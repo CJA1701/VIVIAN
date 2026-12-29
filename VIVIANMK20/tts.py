@@ -1,4 +1,4 @@
-# VIVIAN Mk18 TTS — local synthesis with per-voice effect chains.
+# VIVIAN Mk20 TTS — local synthesis with per-voice effect chains.
 #
 # Two engines share one public surface (speak / stream_speaker /
 # synthesize_to_wav / set_output_device / OUTPUT_* constants) so callers are
@@ -459,7 +459,7 @@ class PiperTTS(_BaseTTS):
             if not prof.model.exists():
                 raise FileNotFoundError(
                     f"Piper voice model not found for profile '{name}': "
-                    f"{prof.model} — run setup_mk18.sh to download voices"
+                    f"{prof.model} — run setup_mk20.sh to download voices"
                 )
 
         # List each distinct profile once (a bare "default" may alias a named
@@ -539,7 +539,7 @@ class KokoroTTS(_BaseTTS):
         p = p if p.is_absolute() else self.base / p
         if not p.exists():
             raise FileNotFoundError(
-                f"Kokoro model file not found: {p} — run setup_mk18.sh to download it"
+                f"Kokoro model file not found: {p} — run setup_mk20.sh to download it"
             )
         return p
 

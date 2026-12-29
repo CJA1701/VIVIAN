@@ -1,4 +1,4 @@
-# VIVIAN Mk18 — Python dependencies (Raspberry Pi 5)
+# VIVIAN Mk20 — Python dependencies (Raspberry Pi 5)
 # System packages also required: ffmpeg, alsa-utils (aplay/amixer), whisper.cpp (built separately)
 
 # Core
@@ -27,6 +27,9 @@ pytz
 # GPS / location
 gps
 geopy
+
+# VITALS (BLE engine telemetry)
+bleak
 
 # Displays
 pygame

@@ -24,6 +24,8 @@ import bcrypt
 import psutil
 from flask import Flask, Response, jsonify, redirect, render_template, request, session, url_for
 
+import weather_service
+
 logger = logging.getLogger(__name__)
 
 # Shared data files (same paths used by crt_display.py, glass_server.py)
@@ -166,8 +168,6 @@ class _SilentCameraPreview:
         self._ensure_thread()
         return self._latest_jpeg
 
-WEATHER_API_URL = "https://api.openweathermap.org/data/2.5/weather"
-WEATHER_CACHE_TTL = 120  # seconds
 
 
 def _read_json(path: str, max_age: float = 5.0) -> Optional[dict]:
@@ -188,11 +188,10 @@ def _read_gps() -> dict:
     """Read GPS state from shared file."""
     data = _read_json(GPS_SHARED_FILE, max_age=5.0)
     if data is None:
-        return {"speed_mph": None, "track": None, "has_fix": False,
+        return {"speed_mph": None, "has_fix": False,
                 "sats_used": 0, "lat": None, "lon": None, "alt": None}
     return {
         "speed_mph": round(data["speed_mph"], 1) if data.get("speed_mph") is not None else None,
-        "track": round(data["track"], 0) if data.get("track") is not None else None,
         "has_fix": data.get("has_fix", False),
         "sats_used": data.get("sats_used", 0),
         "lat": round(data["lat"], 5) if data.get("lat") is not None else None,
@@ -207,6 +206,7 @@ def _read_spotify() -> dict:
     if data is None:
         return {"is_playing": False}
     return {
+        "status": data.get("status", "ok"),
         "is_playing": data.get("is_playing", False),
         "track": data.get("track", ""),
         "artist": data.get("artist", ""),
@@ -314,9 +314,7 @@ class DashboardServer:
         self._thread = None
         self._shutdown = threading.Event()
 
-        # Weather cache
-        self._weather_cache = None
-        self._weather_ts = 0
+        self._weather = weather_service.shared(self._weather_config)
 
         # Login rate limiting: {ip: [timestamps]}
         self._login_attempts: Dict[str, list] = {}
@@ -390,7 +388,8 @@ class DashboardServer:
         @app.route('/api/sentry/toggle', methods=['POST'])
         @login_required
         def sentry_toggle():
-            if os.path.exists(SENTRY_FLAG_PATH):
+            controller = self._sentry_controller
+            if os.path.exists(SENTRY_FLAG_PATH) or (controller is not None and controller.is_active):
                 # Active — deactivate via controller
                 deactivated = False
                 if self._sentry_controller is not None:
@@ -481,39 +480,9 @@ class DashboardServer:
             "assistant": _read_assistant(),
             "sentry_active": os.path.exists(SENTRY_FLAG_PATH),
             "sentry_status": _read_sentry_status(),
-            "weather": self._get_weather(),
+            "weather": self._weather.summary(),
             "diagnostics": _get_diagnostics(),
         }
-
-    def _get_weather(self) -> Optional[dict]:
-        """Fetch weather with caching."""
-        now = time.time()
-        if self._weather_cache and now - self._weather_ts < WEATHER_CACHE_TTL:
-            return self._weather_cache
-
-        api_key = self._weather_config.get('api_key')
-        city = self._weather_config.get('city')
-        if not api_key or not city:
-            return None
-
-        try:
-            import requests
-            state = self._weather_config.get('state', '')
-            country = self._weather_config.get('country', 'US')
-            q = f"{city},{state},{country}" if state else city
-            resp = requests.get(WEATHER_API_URL, params={
-                'q': q, 'appid': api_key, 'units': 'imperial'
-            }, timeout=5)
-            data = resp.json()
-            self._weather_cache = {
-                "temp_f": round(data['main']['temp']),
-                "condition": data['weather'][0]['main'],
-            }
-            self._weather_ts = now
-            return self._weather_cache
-        except Exception as e:
-            logger.debug(f"Weather fetch failed: {e}")
-            return self._weather_cache
 
     def start(self):
         """Start the dashboard server in a daemon thread."""

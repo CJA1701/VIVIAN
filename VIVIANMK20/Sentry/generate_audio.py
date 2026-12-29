@@ -6,7 +6,7 @@ network, no API key needed. Run once on the Pi (or whenever faces are added)
 to populate Sentry/audio/ so sentry never synthesizes repeated lines at runtime.
 
 Usage:
-    cd /home/cjatkinson/VIVIANMK18
+    cd /home/cjatkinson/VIVIANMK20
     python3 Sentry/generate_audio.py
 
     # Force re-render everything (overwrite existing files):

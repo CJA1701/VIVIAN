@@ -2,6 +2,13 @@ import json
 import logging
 import logging.handlers
 import os
+
+# DNS replies occasionally get lost on the car's connection, and by default the
+# resolver waits 5 seconds before asking again, freezing whatever was online.
+# Retry after 1s instead. glibc reads this on first use, so set it up here.
+os.environ.setdefault('RES_OPTIONS', 'single-request-reopen timeout:1 attempts:3')
+
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +27,7 @@ from tts import TextToSpeech
 from spotify_control import SpotifyController
 from assistant import Assistant
 from wake_word import WakeWordDetector
+from voice_log import VoiceLog
 from sentry_controller import SentryController
 
 # Setup logging — rotating file handler so vivian.log can't grow unbounded
@@ -60,7 +68,14 @@ class VIVIAN:
             # Initialize hardware first (LEDs and button)
             logger.info("Initializing hardware controller...")
             self.hardware = HardwareController(self.config)
-            
+
+            # CRT display (optional). Started this early so the boot splash
+            # covers the slow initialization below instead of following it.
+            self.display = None
+            self.display_thread = None
+            self._init_display()
+            self._start_display_daemon()
+
             # Initialize memory manager
             logger.info("Initializing memory manager...")
             self.memory = MemoryManager(self.config)
@@ -75,6 +90,7 @@ class VIVIAN:
 
             logger.info("Initializing audio transcriber...")
             self.audio_transcriber = AudioTranscriber(self.config)
+            self.voice_log = VoiceLog(self.config.voice_log)
 
             # Initialize audio mute controller for stereo
             logger.info("Initializing audio mute controller...")
@@ -100,6 +116,8 @@ class VIVIAN:
             if self.config.sentry:
                 logger.info("Initializing sentry controller...")
                 self.sentry_controller = SentryController(self.config, self.tts, self.hardware)
+            self._rearm_sentry = (self.sentry_controller is not None
+                                  and self.sentry_controller.should_rearm())
 
             # Initialize Glass HUD server (optional)
             self.glass_server = None
@@ -121,6 +139,13 @@ class VIVIAN:
                     sentry_controller=self.sentry_controller
                 )
 
+            # Initialize VITALS BLE telemetry (optional)
+            self.vitals_controller = None
+            if self.config.vitals.get('enabled', False):
+                logger.info("Initializing VITALS controller...")
+                from vitals_controller import VitalsController
+                self.vitals_controller = VitalsController(self.config)
+
             # Initialize assistant (GPT brain)
             logger.info("Initializing assistant...")
             self.assistant = Assistant(
@@ -135,11 +160,6 @@ class VIVIAN:
             # Initialize wake word detector
             logger.info("Initializing wake word detector...")
             self.wake_detector = WakeWordDetector(self.config, self.hardware)
-
-            # Initialize CRT display (optional - gracefully handles missing hardware)
-            self.display = None
-            self.display_thread = None
-            self._init_display()
 
             # Initialize Spotify touch display (optional)
             self.spotify_display = None
@@ -209,7 +229,7 @@ class VIVIAN:
         """Run all pygame operations on this single thread (EGL requires it)."""
         try:
             self.display.init_display()
-            self.display.show_boot()
+            self.display.show_boot(until=self.display.ready)
             self.display.run_daemon()
         except Exception as e:
             logger.error(f"CRT display thread error: {e}")
@@ -219,19 +239,28 @@ class VIVIAN:
     def _display_switch_poller(self):
         """Background thread: poll rotary switch and write mode to shared file."""
         last_mode = -1
+        open_since = None
         while True:
+            time.sleep(0.03)
             try:
                 mode = self.hardware.get_display_mode()
+                if mode == 0:
+                    # Every pin is briefly open between two positions, which
+                    # reads as position 1. Wait it out or Home flashes past.
+                    open_since = open_since or time.monotonic()
+                    if last_mode > 0 and time.monotonic() - open_since < 0.2:
+                        continue
+                else:
+                    open_since = None
                 if mode != last_mode:
                     last_mode = mode
                     tmp = self.DISPLAY_MODE_FILE + ".tmp"
                     with open(tmp, 'w') as f:
                         f.write(str(mode))
                     os.replace(tmp, self.DISPLAY_MODE_FILE)
+                    self.display.wake()
             except Exception:
                 pass
-            import time
-            time.sleep(0.1)
 
     def _start_display_daemon(self):
         """Start CRT display daemon in a background thread."""
@@ -255,6 +284,8 @@ class VIVIAN:
             with open(tmp, 'w') as f:
                 json.dump(data, f)
             os.replace(tmp, self.ASSISTANT_SHARED_FILE)
+            if self.display:
+                self.display.wake()
         except Exception as e:
             logger.debug(f"Could not write assistant state: {e}")
 
@@ -264,8 +295,7 @@ class VIVIAN:
             try:
                 self.display.stop()
                 if self.display_thread is not None:
-                    self.display_thread.join(timeout=2.0)
-                self.display.clear()
+                    self.display_thread.join(timeout=2.0)  # clears the screen on its way out
                 logger.info("CRT display daemon stopped")
             except Exception as e:
                 logger.warning(f"Error stopping CRT display: {e}")
@@ -280,15 +310,23 @@ class VIVIAN:
             return None
         self._last_sentry_check = now
 
-        request_path = '/tmp/vivian_sentry_request'
-        if os.path.exists(request_path):
-            try:
-                os.remove(request_path)
-            except OSError:
-                pass
-            logger.info("Sentry mode requested via Glass")
+        if os.path.exists(self.SENTRY_REQUEST_PATH):
+            self._clear_sentry_request()
+            logger.info("Sentry mode requested remotely")
+            return self.run_sentry_mode
+        if self._rearm_sentry:
+            self._rearm_sentry = False
+            logger.warning("Restarted while sentry was armed: arming again")
             return self.run_sentry_mode
         return None
+
+    SENTRY_REQUEST_PATH = '/tmp/vivian_sentry_request'
+
+    def _clear_sentry_request(self):
+        try:
+            os.remove(self.SENTRY_REQUEST_PATH)
+        except OSError:
+            pass
 
     def _resolve_listen_chime(self):
         """Absolute path to the listening chime, or None if disabled/missing."""
@@ -402,7 +440,12 @@ class VIVIAN:
 
             # Transcribe
             logger.info("Transcribing audio...")
-            user_text = self.audio_transcriber.transcribe(audio_path)
+            clip = self.voice_log.take(audio_path)
+            user_text = None
+            try:
+                user_text = self.audio_transcriber.transcribe(audio_path)
+            finally:
+                self.voice_log.command(clip, user_text, os.path.basename(self.audio_transcriber.model_path))
 
             if not user_text or user_text.strip() == "":
                 logger.warning("No speech detected in recording")
@@ -480,6 +523,7 @@ class VIVIAN:
     
     def run_sentry_mode(self):
         """Enter sentry mode, blocking until known person returns or manual stop."""
+        self._clear_sentry_request()  # this activation answers any request so far
         if self.sentry_controller is None:
             logger.warning("Sentry mode requested but no sentry controller configured")
             self.tts.speak("Sentry mode is not configured.")
@@ -489,11 +533,8 @@ class VIVIAN:
         logger.info("Entering sentry mode")
         logger.info("=" * 60)
 
-        # Save music state and pause before sentry
-        pre_sentry_music = self.spotify.load_state()
-        if pre_sentry_music:
-            logger.info("Pausing music for sentry mode")
-            self.spotify.soft_pause()
+        # soft_resume() below brings the music back only if this stopped it
+        self.spotify.soft_pause()
 
         # Turn off all LEDs during sentry mode (VIVIAN is not listening)
         self.hardware.all_off()
@@ -504,6 +545,7 @@ class VIVIAN:
         self.wake_detector.suspend_callback_watchdog()
         try:
             result = self.sentry_controller.activate()
+            self._clear_sentry_request()  # a press during the run must not re-arm
         finally:
             self.wake_detector.resume_callback_watchdog()
 
@@ -518,6 +560,9 @@ class VIVIAN:
         elif result['reason'] == 'manual_stop':
             self.tts.speak("Sentry mode deactivated.")
             mem_note = "[Sentry mode is now OFF and no longer active — it was manually stopped.]"
+        elif result['reason'] == 'camera_failed':
+            self.tts.speak("I can't get a picture from the camera, so sentry mode is not on.")
+            mem_note = "[Sentry mode is OFF. It could not start because the camera did not respond.]"
         else:
             self.tts.speak("Sentry mode encountered an error and has been deactivated.")
             mem_note = "[Sentry mode is now OFF and no longer active — it stopped due to an error.]"
@@ -531,10 +576,7 @@ class VIVIAN:
         except Exception as e:
             logger.debug(f"Could not record sentry deactivation in memory: {e}")
 
-        # Restore music if it was playing before sentry
-        if pre_sentry_music:
-            logger.info("Resuming music after sentry mode")
-            self._resume_music_async()
+        self._resume_music_async()
 
         # Restore wake LED
         self.hardware.set_wake_mode()
@@ -553,8 +595,9 @@ class VIVIAN:
         logger.info("=" * 60)
         logger.info("")
 
-        # Start CRT display daemon (boot screen + background display loop)
-        self._start_display_daemon()
+        # Drop the boot splash
+        if self.display:
+            self.display.ready.set()
 
         # Start Spotify touch display daemon
         self._start_spotify_display_daemon()
@@ -567,6 +610,10 @@ class VIVIAN:
         if self.dashboard_server:
             self.dashboard_server.start()
 
+        # Start VITALS BLE telemetry if enabled
+        if self.vitals_controller:
+            self.vitals_controller.start()
+
         try:
             # Start wake word detection loop
             # This will call run_assistant_interaction() when wake word/button detected
@@ -574,7 +621,8 @@ class VIVIAN:
             self.wake_detector.listen(
                 on_wake_callback=self.run_assistant_interaction,
                 poll_callback=self._check_sentry_request,
-                on_detect_callback=self._mute_on_detect
+                on_detect_callback=self._mute_on_detect,
+                voice_log=self.voice_log
             )
             
         except KeyboardInterrupt:
@@ -601,6 +649,10 @@ class VIVIAN:
             # Stop Dashboard server
             if self.dashboard_server:
                 self.dashboard_server.stop()
+
+            # Stop VITALS BLE telemetry
+            if self.vitals_controller:
+                self.vitals_controller.stop()
 
             # Stop CRT display daemon
             self._stop_display_daemon()
@@ -637,8 +689,23 @@ class VIVIAN:
             logger.error(f"Error during cleanup: {e}")
 
 
+def _shut_down(_signum, _frame):
+    """SIGTERM (systemctl stop/restart): clean up like Ctrl+C, but never hang.
+
+    Must be installed before pygame starts. SDL otherwise takes SIGTERM for
+    itself, which blanked the CRT and left the process running until systemd
+    killed it 90 seconds later.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    deadline = threading.Timer(10, os._exit, args=(0,))
+    deadline.daemon = True
+    deadline.start()
+    raise KeyboardInterrupt
+
+
 def main():
     """Entry point for VIVIAN"""
+    signal.signal(signal.SIGTERM, _shut_down)
     try:
         # Create and start VIVIAN
         vivian = VIVIAN()

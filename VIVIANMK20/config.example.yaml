@@ -14,9 +14,10 @@ spotify:
 
 anthropic:
   api_key: ""
-  model: "claude-haiku-4-5"
+  model: "claude-sonnet-5-6"   # Haiku 5.5 is cheaper but got this engine's firing order wrong in testing
+  effort: "low"   # thinking before answering: low|medium|high. Remove for Haiku 4.5.
 
-# Local TTS — Piper (binary + voice models downloaded by setup_mk18.sh).
+# Local TTS — Piper (binary + voice models downloaded by setup_mk20.sh).
 # Two voice profiles: the assistant speaks as "default" (alba, warm + a light
 # synthetic edge); sentry mode speaks as "sentry" (GLaDOS).
 tts:
@@ -65,7 +66,32 @@ audio:
 wake_word:
   engine: "none"
   model_path: "models/hey_vivian.onnx"
-  threshold: 0.5        # tune with tools/eval_wakeword.py — do not guess
+  threshold: 0.5        # tune with tools/eval_wakeword.py — do not guess. In-car
+                        # tuning on VIVIAN landed on 0.85 after real drives; start
+                        # there for a car, not 0.5.
+  # Silero VAD gate: an activation only counts while VAD agrees speech is
+  # present, so audio that isn't speech (music, wind, road noise) can't fire
+  # the wake word regardless of what the model scores it. Costs nothing
+  # against real speech — measured on VIVIAN as 11/12 detections with it on,
+  # 11/12 with it off.
+  vad_threshold: 0.5
+  # Consecutive 80ms frames that must clear `threshold` before it counts.
+  # MEASURED AND REJECTED on VIVIAN's trained model: openWakeWord emits a
+  # single-frame SPIKE, not a sustained plateau, so patience=2 detected 0/12
+  # real utterances (patience=1 detected 11/12). Leave at 1 unless you have
+  # re-measured against your own model.
+  patience: 1
+  # Cuts low-frequency rumble (wind buffeting, road/engine noise) before the
+  # wake engine ever sees the audio — speech carries almost no information
+  # below this, so it costs <0.3dB of real signal while cutting 10-20dB+ of
+  # the noise that swamps a wake model at highway speed. 0 disables it.
+  highpass_hz: 150.0
+  # Logs the peak wake score every 2s, plus the raw score on every activation
+  # (gated activations included). Turn on when tuning against real audio, off
+  # for normal use — it's the only way to tell "no audio arriving" apart from
+  # "model never fires" apart from "threshold too high", so turn it on BEFORE
+  # a diagnostic drive, not after.
+  debug_scores: false
   # Only ever open the named vivian_mic PCM. udev pins each dongle to a fixed
   # ALSA card by USB port, so vivian_mic is always the real microphone; falling
   # back to another input device can only land on the spare dongle, whose empty
@@ -75,6 +101,16 @@ wake_word:
 whisper:
   binary_path: "/home/cjatkinson/whisper.cpp/build/bin/whisper-cli"
   model_path: "/home/cjatkinson/whisper.cpp/models/ggml-base.en.bin"
+
+# Keeps short clips of what the microphone hears, for training the wake word and
+# comparing speech-to-text models: wake words, near misses, button presses,
+# commands with their transcripts, and road noise while nobody is talking. They
+# stay on the Pi, but they are recordings of whoever is in the car.
+voice_log:
+  enabled: false
+  dir: "voice_log"
+  max_mb: 5000             # the oldest clips go first (about 40 hours of audio)
+  noise_every_minutes: 5   # while driving; about once an hour when parked
 
 files:
   state_file: "vivian_state.json"
@@ -104,10 +140,31 @@ vehicle:
   rear_end: "3.50 Limited Slip"
   carburetor: "Autolite 2100"
 
+# CRT display
+crt:
+  # Share of the tube's width and height the picture uses; the rest hides behind
+  # the tube's edges. Find yours with: python3 crt_display.py --test
+  # (stop vivian first) and use the largest box with all four sides visible.
+  fill: 0.75
+  # Brightness between sunset and sunrise, 0.2-1.0 (critical alerts never dim)
+  night_brightness: 0.6
+  # Parked this long, show only a small moving clock to protect the tube. 0 = never.
+  idle_clock_minutes: 15
+
 # GPS Configuration
 gps:
   enabled: true
   google_api_key: ""
+
+# VITALS Configuration (Vector Industries Telemetry and Logging System).
+# Reads engine data from a VITALS Hub over Bluetooth LE — read-only: this
+# only subscribes to the Hub's Live/Status/Events notifications, it never
+# writes a Control command. Scanned by service UUID, not a pinned address,
+# per the VITALS BLE protocol's own "no pairing in v1" guidance. See
+# vitals-hub-repo/docs/09-ble-protocol.md for the wire format. The Hub accepts one
+# connection at a time, so the phone app can't connect while VIVIAN is.
+vitals:
+  enabled: false
 
 # Sentry Mode Configuration
 sentry:

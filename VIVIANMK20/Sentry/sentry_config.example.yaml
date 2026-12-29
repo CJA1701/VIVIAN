@@ -55,8 +55,9 @@ tracking:
   high_thresh: 0.5
   low_thresh: 0.1
   buffer: 30
-  alert_cooldown: 45.0
-  unknown_cooldown: 90.0
+  unknown_cooldown: 90.0  # one full alert per intruder per this many seconds; it
+                          # keeps watching, recording and looking for you meanwhile
+  recheck_seconds: 45.0   # re-assess someone still inside; alerts only if it's worse
 
 # Face recognition (InsightFace)
 face_recognition:
@@ -72,7 +73,6 @@ face_quality:
   min_brightness: 40.0
   max_brightness: 220.0
   min_face_size: 80
-  max_face_angle: 30.0
 
 # Known person behavior
 known_person:
@@ -97,7 +97,8 @@ logging:
 
 # AI Threat Analysis (Claude Vision)
 threat_analysis:
-  model: "claude-opus-4-8"   # vision model — opus 4.8 / sonnet 5 / haiku 4.5 (needs vision + structured outputs)
+  model: "claude-sonnet-5-6"   # needs vision + structured outputs
+  effort: "low"                # thinking before answering: low|medium|high; the spoken warning waits for it
   enabled: true
   diagnostic_mode: false
   anthropic_api_key: ""
@@ -114,6 +115,7 @@ tamper_detection:
   obstruction_variance_threshold: 5.0
   obstruction_consecutive_seconds: 5.0
   obstruction_check_interval: 15
+  camera_lost_seconds: 15.0   # USB glitches recover sooner than this
 
 # Video recording on detection events
 recording:
@@ -123,6 +125,14 @@ recording:
   codec: "MJPG"
   max_files: 35
   enabled: true
+  upload_clips: 4         # clips sent to Discord per incident (2-5MB each); 0 = none
+
+# Alert if the car moves while armed (GPS)
+movement:
+  enabled: true
+  speed_mph: 8.0
+  distance_m: 150.0
+  update_seconds: 60.0    # location updates while it keeps moving
 
 # Camera watchdog
 watchdog:

@@ -11,20 +11,26 @@ sentry_config.yaml
 
 # Personal data — never commit real faces, footage, or logs
 face_database/
-VIVIANMK18/Sentry/snapshots/
-VIVIANMK18/Sentry/recordings/
+VIVIANMK20/Sentry/snapshots/
+VIVIANMK20/Sentry/recordings/
+VIVIANMK20/Sentry/outbox/
+VIVIANMK20/Sentry/logs/
+VIVIANMK20/sentry_armed.json
+# Recordings of people's voices
+voice_log/
+wake_samples/
 vivian.log
 vivian_state.json
 vivian_memory.json
 vivian_facts.txt
 
-# Large model downloads (fetched by setup_mk18.sh) — the trained wake-word
+# Large model downloads (fetched by setup_mk20.sh) — the trained wake-word
 # model is the one exception, tracked because it took ~2.5h of GPU to train
-VIVIANMK18/models/*
-!VIVIANMK18/models/hey_vivian.onnx
-VIVIANMK18/voices/
-VIVIANMK18/piper/
-VIVIANMK18/Sentry/audio/
+VIVIANMK20/models/*
+!VIVIANMK20/models/hey_vivian.onnx
+VIVIANMK20/voices/
+VIVIANMK20/piper/
+VIVIANMK20/Sentry/audio/
 
 # Android build artifacts / local SDK config
 VivianGlass/app/build/

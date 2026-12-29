@@ -20,31 +20,27 @@ Features:
 import cv2
 import numpy as np
 import yaml
-import signal
 import sys
-import os
+import subprocess
 import traceback
+import math
 from datetime import datetime, timedelta
 import time
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Optional, Dict, List, Tuple, Any
+from typing import Optional, Dict, List, Tuple
 from collections import defaultdict, deque
 import threading
 import queue
-import smtplib
 import base64
 import json
-from email.message import EmailMessage
-from zoneinfo import ZoneInfo
-import requests
 
-# Claude vision runs synchronously on the detection thread, so while it is in
-# flight the sentry is blind: no detection, no recording, no deterrent. Keep it
-# short — a missed analysis degrades to the pre-rendered deterrent WAV, but a
-# blocked analysis leaves the car unguarded.
+from alert_outbox import VEHICLE, AlertOutbox, severity
+
+# The spoken deterrent waits for this, so keep it short. Watching, recording and
+# the first alert don't wait: analysis runs on its own thread.
 THREAT_ANALYSIS_TIMEOUT_S = 20.0
 
 # Third-party imports with graceful fallback
@@ -132,7 +128,6 @@ class SentryConfig:
     min_brightness: float = 40.0
     max_brightness: float = 220.0
     min_face_size: int = 80
-    max_face_angle: float = 30.0
 
     # Known person behavior
     known_person_cooldown: float = 300.0  # 5 min pause after owner recognized
@@ -162,28 +157,27 @@ class SentryConfig:
     watchdog_retry_delay: float = 2.0
     watchdog_backoff_multiplier: float = 2.0
 
-    # Alert cooldown
-    alert_cooldown_seconds: float = 45.0
-    unknown_cooldown_seconds: float = 45.0  # Global cooldown after unknown alert
+    # Intruder incidents: one full alert per incident, then follow-ups only if
+    # it gets worse. Watching, recording and owner recognition never pause.
+    unknown_cooldown_seconds: float = 45.0
+    recheck_seconds: float = 45.0  # how often to re-assess someone still inside
 
     # Processing
     process_every_n_frames: int = 2
-
-    # Email alerts
-    email_sender: str = ''
-    email_app_password: str = ''
-    email_recipient: str = ''
-    email_smtp_server: str = 'smtp.gmail.com'
-    email_smtp_port: int = 587
-
-    # Discord webhook
-    discord_webhook_url: str = ''
 
     # Tamper detection
     tamper_cooldown_seconds: float = 300.0  # 5 min between tamper alerts
     tamper_obstruction_variance_threshold: float = 5.0  # Pixel variance below this = suspicious
     tamper_obstruction_consecutive_seconds: float = 5.0  # Sustained low variance before alert
     tamper_obstruction_check_interval: int = 15  # Check every N frames to save CPU
+    # A USB glitch recovers within this; only a longer outage is worth an alarm
+    camera_lost_alert_seconds: float = 15.0
+
+    # Movement while armed (theft or towing), from the GPS
+    movement_enabled: bool = True
+    movement_speed_mph: float = 8.0
+    movement_distance_m: float = 150.0
+    movement_update_seconds: float = 60.0
 
     # Detection deadzones — list of (x_min, y_min, x_max, y_max) regions to ignore
     deadzones: List[Tuple[int, int, int, int]] = field(default_factory=list)
@@ -195,10 +189,13 @@ class SentryConfig:
     recording_codec: str = 'MJPG'
     recording_max_files: int = 35
     recording_enabled: bool = True
+    # Clips sent to Discord per incident (~2-5MB each over cellular); 0 = none
+    recording_upload_clips: int = 4
 
     # AI Threat Analysis
     anthropic_api_key: str = ''
-    threat_analysis_model: str = 'claude-opus-4-8'
+    threat_analysis_model: str = 'claude-sonnet-5-6'
+    threat_analysis_effort: str = ''  # low|medium|high; empty = the model's default
     threat_analysis_enabled: bool = True
     threat_analysis_diagnostic_mode: bool = False
     # Free-text description of the camera's vantage point, injected into the
@@ -226,10 +223,9 @@ class SentryConfig:
         snap = cfg.get('snapshots', {})
         log = cfg.get('logging', {})
         wd = cfg.get('watchdog', {})
-        email = cfg.get('email', {})
-        discord = cfg.get('discord', {})
         tamper = cfg.get('tamper_detection', {})
         rec = cfg.get('recording', {})
+        mov = cfg.get('movement', {})
         ta = cfg.get('threat_analysis', {})
 
         return cls(
@@ -258,7 +254,7 @@ class SentryConfig:
             track_high_thresh=trk.get('high_thresh', 0.5),
             track_low_thresh=trk.get('low_thresh', 0.1),
             track_buffer=trk.get('buffer', 30),
-            alert_cooldown_seconds=trk.get('alert_cooldown', 45.0),
+            recheck_seconds=trk.get('recheck_seconds', 45.0),
             unknown_cooldown_seconds=trk.get('unknown_cooldown', 45.0),
 
             face_database_path=fr.get('database_path', 'face_database'),
@@ -271,7 +267,6 @@ class SentryConfig:
             min_brightness=fq.get('min_brightness', 40.0),
             max_brightness=fq.get('max_brightness', 220.0),
             min_face_size=fq.get('min_face_size', 80),
-            max_face_angle=fq.get('max_face_angle', 30.0),
 
             known_person_cooldown=kp.get('cooldown_seconds', 300.0),
             known_person_stops=kp.get('stop_system', False),
@@ -293,18 +288,17 @@ class SentryConfig:
             watchdog_retry_delay=wd.get('retry_delay', 2.0),
             watchdog_backoff_multiplier=wd.get('backoff_multiplier', 2.0),
 
-            email_sender=email.get('sender', ''),
-            email_app_password=email.get('app_password', ''),
-            email_recipient=email.get('recipient', ''),
-            email_smtp_server=email.get('smtp_server', 'smtp.gmail.com'),
-            email_smtp_port=email.get('smtp_port', 587),
-
-            discord_webhook_url=discord.get('webhook_url', ''),
-
             tamper_cooldown_seconds=tamper.get('cooldown_seconds', 300.0),
             tamper_obstruction_variance_threshold=tamper.get('obstruction_variance_threshold', 5.0),
             tamper_obstruction_consecutive_seconds=tamper.get('obstruction_consecutive_seconds', 5.0),
             tamper_obstruction_check_interval=tamper.get('obstruction_check_interval', 15),
+
+            camera_lost_alert_seconds=tamper.get('camera_lost_seconds', 15.0),
+
+            movement_enabled=mov.get('enabled', True),
+            movement_speed_mph=mov.get('speed_mph', 8.0),
+            movement_distance_m=mov.get('distance_m', 150.0),
+            movement_update_seconds=mov.get('update_seconds', 60.0),
 
             recording_dir=rec.get('directory', 'recordings'),
             recording_duration_seconds=rec.get('duration_seconds', 30.0),
@@ -312,9 +306,11 @@ class SentryConfig:
             recording_codec=rec.get('codec', 'MJPG'),
             recording_max_files=rec.get('max_files', 35),
             recording_enabled=rec.get('enabled', True),
+            recording_upload_clips=rec.get('upload_clips', 4),
 
             anthropic_api_key=ta.get('anthropic_api_key', ''),
-            threat_analysis_model=ta.get('model', 'claude-opus-4-8'),
+            threat_analysis_model=ta.get('model', 'claude-sonnet-5-6'),
+            threat_analysis_effort=ta.get('effort', ''),
             threat_analysis_enabled=ta.get('enabled', True),
             threat_analysis_diagnostic_mode=ta.get('diagnostic_mode', False),
             threat_analysis_camera_perspective=ta.get('camera_perspective', ''),
@@ -431,7 +427,7 @@ class MotionDetector:
 
         # Grace period: bypass motion detection for first N seconds
         if self.start_time is not None:
-            elapsed = time.time() - self.start_time
+            elapsed = time.monotonic() - self.start_time
             if elapsed < self.config.motion_warmup_seconds:
                 return True
 
@@ -483,7 +479,6 @@ class PersonDetector:
         self.model: Optional[YOLO] = None
         self.confirmation_buffer: deque = deque(maxlen=config.confirmation_frames)
         self.tracked_persons: Dict[int, Dict] = {}
-        self.alerted_tracks: Dict[int, datetime] = {}
 
         self._load_model()
 
@@ -598,24 +593,6 @@ class PersonDetector:
         hit_count = sum(self.confirmation_buffer)
         return hit_count >= self.config.confirmation_min_hits
 
-    def should_alert(self, track_id: int) -> bool:
-        now = datetime.now()
-        if track_id in self.alerted_tracks:
-            last_alert = self.alerted_tracks[track_id]
-            cooldown = timedelta(seconds=self.config.alert_cooldown_seconds)
-            if now - last_alert < cooldown:
-                return False
-        self.alerted_tracks[track_id] = now
-        return True
-
-    def get_new_track_ids(self, detections: List[Dict]) -> List[int]:
-        new_ids = []
-        for det in detections:
-            track_id = det.get('track_id')
-            if track_id is not None and self.should_alert(track_id):
-                new_ids.append(track_id)
-        return new_ids
-
     def cleanup_old_tracks(self, max_age_seconds: float = 60.0):
         now = datetime.now()
         cutoff = timedelta(seconds=max_age_seconds)
@@ -625,8 +602,6 @@ class PersonDetector:
         ]
         for tid in old_tracks:
             del self.tracked_persons[tid]
-            if tid in self.alerted_tracks:
-                del self.alerted_tracks[tid]
 
     def reset_confirmation(self):
         self.confirmation_buffer.clear()
@@ -652,8 +627,7 @@ class FaceQualityScorer:
         return float(np.mean(gray)), float(np.std(gray))
 
     def score_face(self, face_img: np.ndarray,
-                   face_bbox: Tuple[int, int, int, int],
-                   pose: Optional[Tuple[float, float, float]] = None) -> Dict:
+                   face_bbox: Tuple[int, int, int, int]) -> Dict:
         x1, y1, x2, y2 = face_bbox
         width = x2 - x1
         height = y2 - y1
@@ -666,13 +640,7 @@ class FaceQualityScorer:
         brightness, contrast = self.compute_brightness_score(face_img)
         brightness_ok = self.config.min_brightness <= brightness <= self.config.max_brightness
 
-        pose_ok = True
-        if pose is not None and len(pose) >= 2:
-            yaw, pitch = float(pose[0]), float(pose[1])
-            pose_ok = (abs(yaw) <= self.config.max_face_angle and
-                      abs(pitch) <= self.config.max_face_angle)
-
-        quality_ok = size_ok and blur_ok and brightness_ok and pose_ok
+        quality_ok = size_ok and blur_ok and brightness_ok
 
         return {
             'quality_ok': quality_ok,
@@ -682,9 +650,7 @@ class FaceQualityScorer:
             'blur_ok': blur_ok,
             'brightness': brightness,
             'contrast': contrast,
-            'brightness_ok': brightness_ok,
-            'pose': pose,
-            'pose_ok': pose_ok
+            'brightness_ok': brightness_ok
         }
 
 
@@ -719,6 +685,9 @@ class FaceRecognizer:
         try:
             self.app = FaceAnalysis(
                 name='buffalo_l',
+                # The other three models (age, landmarks) aren't used here and
+                # take two thirds of the time
+                allowed_modules=['detection', 'recognition'],
                 providers=['CPUExecutionProvider']
             )
             # Faces are detected inside person-bbox crops (close-range,
@@ -778,46 +747,6 @@ class FaceRecognizer:
         except Exception as e:
             self.logger.error(f"Error loading {img_path}: {e}")
 
-    def detect_faces(self, frame: np.ndarray) -> List[Dict]:
-        if self.app is None:
-            return []
-        try:
-            faces = self.app.get(frame)
-        except Exception as e:
-            self.logger.error(f"Face detection error: {e}")
-            return []
-
-        face_infos = []
-        for face in faces:
-            bbox = tuple(map(int, face.bbox))
-            x1, y1, x2, y2 = bbox
-
-            h, w = frame.shape[:2]
-            x1, y1 = max(0, x1), max(0, y1)
-            x2, y2 = min(w, x2), min(h, y2)
-
-            if x2 <= x1 or y2 <= y1:
-                continue
-
-            face_img = frame[y1:y2, x1:x2]
-
-            # Get pose directly from InsightFace
-            pose = None
-            if hasattr(face, 'pose'):
-                pose = tuple(float(v) for v in face.pose)
-
-            quality = self.quality_scorer.score_face(face_img, (x1, y1, x2, y2), pose)
-
-            face_infos.append({
-                'bbox': (x1, y1, x2, y2),
-                'embedding': face.embedding,
-                'quality': quality,
-                'pose': pose,
-                'face_img': face_img
-            })
-
-        return face_infos
-
     def identify_face(self, embedding: np.ndarray) -> Tuple[str, float]:
         if not self.known_faces:
             return 'Unknown', 0.0
@@ -868,15 +797,11 @@ class FaceRecognizer:
             return None
 
         face_img = crop[fy1:fy2, fx1:fx2]
-        pose = None
-        if hasattr(face, 'pose'):
-            pose = tuple(float(v) for v in face.pose)
-        quality = self.quality_scorer.score_face(face_img, (fx1, fy1, fx2, fy2), pose)
+        quality = self.quality_scorer.score_face(face_img, (fx1, fy1, fx2, fy2))
 
         return {
             'embedding': face.embedding,
             'quality': quality,
-            'pose': pose,
         }
 
     def identify_all_persons(self, frame: np.ndarray,
@@ -926,29 +851,7 @@ class FaceRecognizer:
             if tid in self.track_vote_frames:
                 self.track_vote_frames[tid] += 1
 
-        # Evict vote buffers for tracks that are no longer being detected.
-        # ByteTrack re-IDs a person after an occlusion (id 5 becomes id 9) and
-        # the abandoned id's buffer used to live forever: track_vote_frames only
-        # advances for tids present in the current frame, so the abandoned
-        # entry's timeout could never fire. A lingering entry keeps
-        # has_any_votes True in process_frame, which zeroes the
-        # confirmed-no-face counter every frame — permanently disabling the only
-        # alert path for an intruder whose face never resolves.
-        active_set = set(active_track_ids)
-        for tid in list(self.track_voting.keys()):
-            if tid in active_set:
-                self.track_missing_frames.pop(tid, None)
-                continue
-            missed = self.track_missing_frames.get(tid, 0) + 1
-            self.track_missing_frames[tid] = missed
-            if missed >= self.config.face_voting_timeout_frames:
-                self.logger.debug(
-                    f"Evicting stale vote buffer for track {tid} "
-                    f"(absent {missed} frames)"
-                )
-                self.track_voting.pop(tid, None)
-                self.track_vote_frames.pop(tid, None)
-                self.track_missing_frames.pop(tid, None)
+        self.age_votes(active_track_ids)
 
         # Check if any tracks have reached voting threshold or timed out
         resolved_tracks: Dict[int, Dict] = {}  # track_id -> result
@@ -1026,6 +929,33 @@ class FaceRecognizer:
             'unknown_track_ids': unknown_track_ids,
             'all_results': resolved_tracks
         }
+
+    def age_votes(self, active_track_ids):
+        """Drop votes for people who have been gone a while, but keep them through
+        a missed frame or two, so recognizing the owner doesn't start over."""
+        # Evict vote buffers for tracks that are no longer being detected.
+        # ByteTrack re-IDs a person after an occlusion (id 5 becomes id 9) and
+        # the abandoned id's buffer used to live forever: track_vote_frames only
+        # advances for tids present in the current frame, so the abandoned
+        # entry's timeout could never fire. A lingering entry keeps
+        # has_any_votes True in process_frame, which zeroes the
+        # confirmed-no-face counter every frame — permanently disabling the only
+        # alert path for an intruder whose face never resolves.
+        active_set = set(active_track_ids)
+        for tid in list(self.track_voting.keys()):
+            if tid in active_set:
+                self.track_missing_frames.pop(tid, None)
+                continue
+            missed = self.track_missing_frames.get(tid, 0) + 1
+            self.track_missing_frames[tid] = missed
+            if missed >= self.config.face_voting_timeout_frames:
+                self.logger.debug(
+                    f"Evicting stale vote buffer for track {tid} "
+                    f"(absent {missed} frames)"
+                )
+                self.track_voting.pop(tid, None)
+                self.track_vote_frames.pop(tid, None)
+                self.track_missing_frames.pop(tid, None)
 
     def reset_voting(self, track_id: Optional[int] = None):
         """Clear voting buffers. If track_id given, only that track."""
@@ -1158,9 +1088,12 @@ class VideoRecorder:
     rejected while a recording is active.
     """
 
-    def __init__(self, config: SentryConfig, logger: LogManager):
+    def __init__(self, config: SentryConfig, logger: LogManager, on_saved=None):
         self.config = config
         self.logger = logger
+        self.on_saved = on_saved  # called with (path, frame count) from the writer thread
+        # Frames arrive from the camera thread while alerts start recordings
+        self._lock = threading.RLock()
         self.recording_dir = Path(config.recording_dir)
         self.recording_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1169,7 +1102,6 @@ class VideoRecorder:
         self._stop_event = threading.Event()
         self._writer_thread: Optional[threading.Thread] = None
         self._recording_start: Optional[float] = None
-        self._frame_size: Optional[Tuple[int, int]] = None
 
     @property
     def is_recording(self) -> bool:
@@ -1177,8 +1109,11 @@ class VideoRecorder:
 
     def start_recording(self, trigger_type: str) -> bool:
         """Begin a new recording. Returns False if already recording."""
+        with self._lock:
+            return self._start(trigger_type)
+
+    def _start(self, trigger_type: str) -> bool:
         if self._recording:
-            self.logger.info(f"Recording already in progress, ignoring {trigger_type} trigger")
             return False
 
         # A previous writer may still be draining. It must be finished before we
@@ -1209,7 +1144,6 @@ class VideoRecorder:
         # monotonic: wall clock steps at boot (no RTC battery), which could make
         # this elapsed check negative or enormous.
         self._recording_start = time.monotonic()
-        self._frame_size = None
 
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
@@ -1229,36 +1163,33 @@ class VideoRecorder:
         every later start_recording() was refused, killing video capture for the
         rest of the sentry run, precisely during the event it exists to record.
         """
-        if not self._recording or self._recording_start is None:
-            return
-        if time.monotonic() - self._recording_start >= self.config.recording_duration_seconds:
+        with self._lock:
+            if not self._recording or self._recording_start is None:
+                return
+            expired = (time.monotonic() - self._recording_start
+                       >= self.config.recording_duration_seconds)
+        if expired:
             self.stop_recording()
 
     def feed_frame(self, frame: np.ndarray) -> None:
         """Feed a frame to the active recording. Auto-stops after duration limit."""
-        if not self._recording or self._frame_queue is None:
-            return
-
-        # Auto-stop after configured duration
-        if time.monotonic() - self._recording_start >= self.config.recording_duration_seconds:
-            self.stop_recording()
-            return
-
-        # Capture frame size from first frame
-        if self._frame_size is None:
-            self._frame_size = (frame.shape[1], frame.shape[0])
-
+        self.poll()
+        with self._lock:
+            if not self._recording:
+                return
+            frame_queue = self._frame_queue
         try:
-            self._frame_queue.put_nowait(frame.copy())
+            frame_queue.put_nowait(frame)
         except queue.Full:
-            pass  # Drop frame rather than block the main loop
+            pass  # Drop frame rather than block the camera thread
 
     def stop_recording(self) -> None:
         """Signal the writer thread to finish and stop recording."""
-        if not self._recording:
-            return
-        self._recording = False
-        self._stop_event.set()
+        with self._lock:
+            if not self._recording:
+                return
+            self._recording = False
+            self._stop_event.set()
         self.logger.info("Recording stop signalled")
 
     def _writer_loop(self, filepath: Path, frame_queue: "queue.Queue",
@@ -1303,6 +1234,11 @@ class VideoRecorder:
                 f"{frames_written / max(self.config.recording_fps, 1):.1f}s)"
             )
             self._cleanup_old_recordings()
+            if frames_written and self.on_saved:
+                try:
+                    self.on_saved(filepath, frames_written)
+                except Exception as e:
+                    self.logger.error(f"Clip follow-up failed: {e}")
 
     def _cleanup_old_recordings(self) -> None:
         """Delete oldest .avi files beyond max_files limit."""
@@ -1353,8 +1289,7 @@ class ThreatAnalyzer:
     """AI-powered threat classification using Claude vision.
 
     Model is set via sentry_config.yaml threat_analysis.model
-    (default claude-opus-4-8). Must support vision + structured outputs
-    (Opus 4.8, Sonnet 5, or Haiku 4.5).
+    (default claude-sonnet-5-6). Must support vision + structured outputs.
     """
 
     # Structured output schema — the API guarantees the response is valid
@@ -1384,6 +1319,9 @@ class ThreatAnalyzer:
         "required": ["activity_level", "description", "reasoning", "deterrent_message"],
         "additionalProperties": False
     }
+
+    REFUSAL_FALLBACK_MODELS = ("claude-sonnet-5-5", "claude-sonnet-5-6",
+                               "claude-opus-5", "claude-opus-5-5", "claude-opus-5-6")
 
     def __init__(self, config: SentryConfig, logger: LogManager):
         self.config = config
@@ -1421,8 +1359,11 @@ class ThreatAnalyzer:
         with open(image_path, "rb") as f:
             return base64.b64encode(f.read()).decode('utf-8')
 
-    def analyze_threat(self, snapshot_path: Path) -> ThreatAssessment:
-        """Analyze a snapshot for threat level using Claude vision."""
+    def analyze_threat(self, snapshot_path: Path, engine: str = '') -> ThreatAssessment:
+        """Analyze a snapshot for threat level using Claude vision.
+
+        engine is a line of vehicle data ("Engine: off"), or empty if unknown.
+        """
         if self.client is None or not self.config.threat_analysis_enabled:
             return ThreatAssessment(
                 threat_level=5,
@@ -1450,10 +1391,12 @@ class ThreatAnalyzer:
             else:
                 perspective = self.config.threat_analysis_camera_perspective.strip()
                 perspective_block = f"Camera placement: {perspective}\n\n" if perspective else ""
+                engine_block = f"Reading from the vehicle itself, not the image: {engine}\n\n" if engine else ""
                 prompt = (
                     "This image is from the interior camera of a privately owned parked vehicle. "
                     "The owner wants to know what is happening inside their car while it is parked.\n\n"
                     f"{perspective_block}"
+                    f"{engine_block}"
                     "Look closely at the person's posture and hands, and at any objects or tools they "
                     "are holding or reaching for — e.g. a screwdriver, pry bar, cutting tool, wires, "
                     "the ignition/steering column, or open storage compartments. Rate the activity "
@@ -1482,11 +1425,24 @@ class ThreatAnalyzer:
 
             self.logger.info("Analyzing threat with Claude vision...")
 
+            output_config = {"format": {"type": "json_schema", "schema": self.OUTPUT_SCHEMA}}
+            if self.config.threat_analysis_effort:
+                output_config["effort"] = self.config.threat_analysis_effort
+            options = {}
+            if self.config.threat_analysis_model.startswith(self.REFUSAL_FALLBACK_MODELS):
+                # A photo of someone holding a tool can trip a safety filter. Have
+                # the API retry on another model instead of losing the assessment.
+                options = {
+                    "extra_headers": {"anthropic-beta": "server-side-fallback-2026-07-01"},
+                    "extra_body": {"fallbacks": "default"},
+                }
+
             response = self.client.messages.create(
                 model=self.config.threat_analysis_model,
-                max_tokens=500,
+                max_tokens=4000,  # includes thinking; the answer itself is ~200
                 system=system_msg,
-                output_config={"format": {"type": "json_schema", "schema": self.OUTPUT_SCHEMA}},
+                output_config=output_config,
+                **options,
                 messages=[
                     {
                         "role": "user",
@@ -1516,21 +1472,22 @@ class ThreatAnalyzer:
                     error="Refusal"
                 )
 
-            result_text = next(
-                (b.text for b in response.content if b.type == "text"), ""
+            result_text = "".join(
+                b.text for b in response.content if b.type == "text"
             ).strip()
-            if not result_text:
+            # Only a normal finish guarantees the JSON is complete and matches the
+            # schema; max_tokens and schema_enforcement_failed can both cut it off.
+            if response.stop_reason != "end_turn" or not result_text:
                 self.logger.warning(
-                    f"Claude returned empty content — stop_reason={response.stop_reason!r}"
+                    f"No usable assessment — stop_reason={response.stop_reason!r}"
                 )
                 return ThreatAssessment(
                     threat_level=5,
                     description="Analysis unavailable",
                     reasoning=f"Model did not respond (stop_reason={response.stop_reason})",
-                    error="Empty response"
+                    error="Incomplete response"
                 )
 
-            # Structured outputs guarantee valid JSON matching OUTPUT_SCHEMA
             result = json.loads(result_text)
 
             assessment = ThreatAssessment(
@@ -1571,11 +1528,51 @@ class CameraWatchdog:
     def __init__(self, config: SentryConfig, logger: LogManager):
         self.config = config
         self.logger = logger
-        self.last_frame_time: Optional[datetime] = None
+        self.last_frame_time: Optional[float] = None
         self.consecutive_failures: int = 0
         self.camera: Optional[cv2.VideoCapture] = None
         self.is_healthy: bool = False
         self._lock = threading.Lock()
+        self.gamma = self.GAMMA_NORMAL
+        self._next_light_check = 0.0
+
+    # The camera exposes for the bright windows, which leaves whoever is sitting
+    # in front of them nearly black. Raising its gamma lifts the shadows without
+    # blowing out the glass or slowing the frame rate, as a longer exposure does.
+    GAMMA_NORMAL = 100
+    GAMMA_MAX = 300
+    TARGET_LUMA = 90.0
+    LIGHT_CHECK_S = 0.5
+
+    def _original_luma(self, luma):
+        """What a brightness would be with the gamma left at normal."""
+        return 255.0 * (np.asarray(luma, dtype=np.float64) / 255.0) ** (self.gamma / 100.0)
+
+    def adapt_to_light(self, frame: np.ndarray):
+        """Brighten a dark cabin, by as much as it needs. Call from the thread
+        that reads the camera."""
+        now = time.monotonic()
+        if self.config.brightness_mode != 'adaptive' or now < self._next_light_check:
+            return
+        self._next_light_check = now + self.LIGHT_CHECK_S
+        seen = float(np.median(cv2.cvtColor(cv2.resize(frame, (160, 90)), cv2.COLOR_BGR2GRAY)))
+        original = min(max(float(self._original_luma(seen)), 1.0), 254.0)
+        wanted = 100.0 * np.log(original / 255.0) / np.log(self.TARGET_LUMA / 255.0)
+        wanted = min(max(wanted, self.GAMMA_NORMAL), self.GAMMA_MAX)
+        # Whole steps, and only for a real change, so it doesn't hunt
+        if abs(wanted - self.gamma) < 40:
+            return
+        gamma = int(round(wanted / 50.0) * 50)
+        with self._lock:
+            if self.camera is None or not self.camera.set(cv2.CAP_PROP_GAMMA, gamma):
+                return
+            self.gamma = gamma
+        self.logger.info(f"Camera gamma {gamma} (scene brightness {original:.0f})")
+
+    def undo_gamma(self, gray: np.ndarray) -> np.ndarray:
+        if self.gamma == self.GAMMA_NORMAL:
+            return gray
+        return cv2.LUT(gray, np.round(self._original_luma(np.arange(256))).astype(np.uint8))
 
     def initialize_camera(self) -> Optional[cv2.VideoCapture]:
         retry_delay = self.config.watchdog_retry_delay
@@ -1588,10 +1585,14 @@ class CameraWatchdog:
                 if not camera.isOpened():
                     raise RuntimeError(f"Failed to open camera at index {self.config.camera_index}")
 
+                # Uncompressed video is limited to 10fps at 720p over USB
+                camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
                 camera.set(cv2.CAP_PROP_FRAME_WIDTH, self.config.resolution[0])
                 camera.set(cv2.CAP_PROP_FRAME_HEIGHT, self.config.resolution[1])
                 camera.set(cv2.CAP_PROP_FPS, self.config.fps)
                 camera.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3)
+                camera.set(cv2.CAP_PROP_GAMMA, self.GAMMA_NORMAL)  # the camera remembers the last one
+                self.gamma = self.GAMMA_NORMAL
 
                 ret, _ = camera.read()
                 if not ret:
@@ -1607,7 +1608,7 @@ class CameraWatchdog:
                     self.camera = camera
                     self.is_healthy = True
                     self.consecutive_failures = 0
-                    self.last_frame_time = datetime.now()
+                    self.last_frame_time = time.monotonic()
 
                 return camera
 
@@ -1643,7 +1644,7 @@ class CameraWatchdog:
                 return False, None
 
             if ret:
-                self.last_frame_time = datetime.now()
+                self.last_frame_time = time.monotonic()
                 self.consecutive_failures = 0
                 return True, frame
             else:
@@ -1657,7 +1658,7 @@ class CameraWatchdog:
         with self._lock:
             if not self.is_healthy or self.last_frame_time is None:
                 return False
-            elapsed = (datetime.now() - self.last_frame_time).total_seconds()
+            elapsed = time.monotonic() - self.last_frame_time
             if elapsed > self.config.watchdog_timeout:
                 self.logger.warning(f"Camera timeout: {elapsed:.1f}s since last frame")
                 self.is_healthy = False
@@ -1710,11 +1711,11 @@ class TamperDetector:
 
     def check_frame(self, frame: np.ndarray) -> bool:
         """Return True if obstruction is confirmed (sustained low variance)."""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         variance = float(np.var(gray))
 
         if variance < self.config.tamper_obstruction_variance_threshold:
-            now = time.time()
+            now = time.monotonic()
             if self._low_variance_start is None:
                 self._low_variance_start = now
                 self.logger.warning(
@@ -1739,14 +1740,215 @@ class TamperDetector:
 
 
 # ============================================================================
+# Movement (GPS)
+# ============================================================================
+
+GPS_SHARED_FILE = "/tmp/vivian_gps.json"
+
+
+class MovementMonitor:
+    """Knows where the car is, and whether it has left where it was parked."""
+
+    MIN_SATS = 5           # fewer than this and the position wanders on its own
+    MAX_AGE_S = 10
+    SPEED_CONFIRM_S = 5
+    SPEED_MIN_DISTANCE_M = 30
+    DISTANCE_CONFIRM_S = 10
+
+    def __init__(self, config: SentryConfig):
+        self.config = config
+        self.reset()
+
+    def reset(self):
+        self._first_fixes: List[Tuple[float, float]] = []
+        self._parked: Optional[Tuple[float, float]] = None
+        self._fast_since: Optional[float] = None
+        self._far_since: Optional[float] = None
+        self._last: Optional[Tuple[float, float]] = None
+        self.speed_mph = 0.0
+
+    def _read(self) -> Optional[Dict]:
+        try:
+            with open(GPS_SHARED_FILE) as f:
+                gps = json.load(f)
+            if (gps.get('has_fix') and gps['lat'] is not None and gps['lon'] is not None
+                    and abs(time.time() - gps.get('timestamp', 0)) < self.MAX_AGE_S):
+                return gps
+        except (OSError, ValueError, KeyError):
+            pass
+        return None
+
+    @staticmethod
+    def _distance_m(a, b) -> float:
+        dy = (a[0] - b[0]) * 111195
+        dx = (a[1] - b[1]) * 111195 * math.cos(math.radians(a[0]))
+        return math.hypot(dx, dy)
+
+    def update(self) -> bool:
+        """Call about once a second. True while the car is clearly moving away."""
+        gps = self._read()
+        if gps is None:
+            return False
+        here = (gps['lat'], gps['lon'])
+        self._last = here
+        if gps.get('sats_used', 0) < self.MIN_SATS:
+            return False
+        self.speed_mph = gps.get('speed_mph') or 0.0
+
+        if self._parked is None:
+            self._first_fixes.append(here)
+            if len(self._first_fixes) >= 10:
+                mid = len(self._first_fixes) // 2
+                self._parked = (sorted(p[0] for p in self._first_fixes)[mid],
+                                sorted(p[1] for p in self._first_fixes)[mid])
+            return False
+
+        # Both tests must hold for several seconds: one wild GPS fix isn't theft
+        now = time.monotonic()
+        away = self._distance_m(here, self._parked)
+        fast = (self.speed_mph >= self.config.movement_speed_mph
+                and away >= self.SPEED_MIN_DISTANCE_M)
+        self._fast_since = (self._fast_since or now) if fast else None
+        far = away >= self.config.movement_distance_m
+        self._far_since = (self._far_since or now) if far else None
+        return bool((fast and now - self._fast_since >= self.SPEED_CONFIRM_S)
+                    or (far and now - self._far_since >= self.DISTANCE_CONFIRM_S))
+
+    def describe(self) -> str:
+        """Where the car is, with a map link. Empty if it was never known."""
+        gps = self._read()
+        spot = (gps['lat'], gps['lon']) if gps else self._last
+        if spot is None:
+            return ""
+        label = "Location" if gps else "Last known location"
+        return f"{label}: https://maps.google.com/?q={spot[0]:.5f},{spot[1]:.5f}"
+
+
+# ============================================================================
+# Engine (VITALS)
+# ============================================================================
+
+VITALS_SHARED_FILE = "/tmp/vivian_vitals.json"
+
+
+class EngineMonitor:
+    """Engine state from the VITALS Hub. Silent when there isn't one."""
+
+    MAX_AGE_S = 5
+    CONFIRM_S = 2          # a single stray spark reading isn't a start
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._seen_off = False
+        self._running_since: Optional[float] = None
+        self.started_at: Optional[float] = None  # monotonic; started while armed
+
+    @staticmethod
+    def _read() -> Optional[Dict]:
+        """Live engine data, or None without a connected Hub reporting real readings.
+
+        A connected Hub that sends nothing has gone to sleep, which it only does
+        with the engine off. It wakes by itself when the engine cranks.
+        """
+        try:
+            path = Path(VITALS_SHARED_FILE)
+            if time.time() - path.stat().st_mtime > EngineMonitor.MAX_AGE_S:
+                return None
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+        if not state.get('connected') or not state.get('status'):
+            return None
+        live = state.get('live') or {'running': False}
+        return None if live.get('sim') else live
+
+    def update(self):
+        """Call about once a second to notice the engine starting or stopping."""
+        live = self._read()
+        if live is None:
+            self._running_since = None
+            return
+        if not live.get('running'):
+            self.reset()
+            self._seen_off = True
+            return
+        now = time.monotonic()
+        self._running_since = self._running_since or now
+        # An engine that was already running when armed isn't a start
+        if self._seen_off and self.started_at is None and now - self._running_since >= self.CONFIRM_S:
+            self.started_at = now
+
+    def describe(self) -> str:
+        live = self._read()
+        if live is None:
+            return ""
+        if not live.get('running'):
+            return "Engine: off"
+        rpm = live.get('rpm')
+        return "Engine: RUNNING" + (f" at {rpm:.0f} rpm" if rpm is not None else "")
+
+
+# ============================================================================
 # Main Sentry System
 # ============================================================================
 
-class VehicleSentry:
-    """Main sentry system orchestrator"""
+class SentryHooks:
+    """What the host does with sentry events. The defaults do nothing."""
 
-    def __init__(self, config: Optional[SentryConfig] = None):
-        self.config = config or SentryConfig()
+    def armed(self):
+        """The camera works and the car is being watched."""
+
+    def say(self, key: str, text: str):
+        """Play a short line without blocking."""
+
+    def deterrent(self, assessment: ThreatAssessment):
+        """Warn the intruder aloud without blocking."""
+
+    def welcome(self, names: List[str]):
+        """Greet a recognized person. May block."""
+
+    def status(self, event: str, assessment: Optional[ThreatAssessment] = None):
+        """Publish the latest event for the displays."""
+
+
+@dataclass
+class Incident:
+    """One intruder event, from the first alert until its cooldown runs out."""
+    until: float
+    last_check: float
+    persons: int
+    level: int = 0
+    analyzing: bool = False
+    extra_person_frames: int = 0
+    clips_sent: int = 0
+    clips_allowed: int = 0
+    repeat: int = 0            # how many incidents in a row this person has caused
+    recheck_s: float = 45.0
+
+
+class VehicleSentry:
+    """Main sentry system orchestrator.
+
+    Nothing slow runs on the detection loop. The camera has its own thread,
+    which also feeds the recorder; AI analysis, alerts, speech and clip
+    compression each run elsewhere. So a bad connection can never stop the
+    sentry from watching or recording.
+    """
+
+    CAMERA_GIVE_UP_S = 180.0      # hand control back rather than retry forever
+    MAX_FRAME_ERRORS = 20
+    LOOK_AFTER_SEEN_S = 10.0      # keep checking this long after last seeing someone
+    ENGINE_GRACE_S = 20.0         # time to recognize the owner before reporting a start
+    INTRUDER_MEMORY_S = 600.0     # a stranger seen this recently is behind the start
+    CLIP_MAX_BYTES = 9_000_000    # Discord refuses more than 10MB
+
+    def __init__(self, config: SentryConfig, outbox: AlertOutbox,
+                 hooks: Optional[SentryHooks] = None):
+        self.config = config
+        self.outbox = outbox
+        self.hooks = hooks or SentryHooks()
 
         # Initialize components
         self.logger = LogManager(self.config)
@@ -1758,24 +1960,21 @@ class VehicleSentry:
         self.watchdog = CameraWatchdog(self.config, self.logger)
         self.threat_analyzer = ThreatAnalyzer(self.config, self.logger)
         self.tamper_detector = TamperDetector(self.config, self.logger)
+        self.movement = MovementMonitor(self.config)
+        self.engine = EngineMonitor()
 
-        # Video recorder
         self.video_recorder: Optional[VideoRecorder] = None
         if self.config.recording_enabled:
-            self.video_recorder = VideoRecorder(self.config, self.logger)
+            self.video_recorder = VideoRecorder(self.config, self.logger, self._clip_saved)
 
         # Face recognizer (may fail gracefully)
         self.face_recognizer: Optional[FaceRecognizer] = None
         self._init_face_recognizer()
 
-        # State
-        self.running = False
-        self.paused_until: Optional[datetime] = None  # Known-person cooldown
-        self.unknown_paused_until: Optional[datetime] = None  # Unknown-person cooldown
-        self.frame_count = 0
-        self.last_cleanup = datetime.now()
-        self._confirmed_no_face_frames = 0  # Frames since confirmation with no face votes
-        self._last_tamper_alert: Optional[datetime] = None
+        self.last_cleanup = time.monotonic()
+        self._stop = threading.Event()
+        self._frame_lock = threading.Lock()
+        self.reset_for_run()
 
     def _init_face_recognizer(self):
         try:
@@ -1786,6 +1985,49 @@ class VehicleSentry:
         except Exception as e:
             self.logger.error(f"Face recognizer init failed: {e}")
             self.face_recognizer = None
+
+    def reset_for_run(self):
+        """Clear everything from the last run; the loaded models are kept."""
+        # A new event, not clear(): threads left over from the last run must
+        # still see theirs set.
+        self._stop = threading.Event()
+        self.end_reason = 'stopped'  # stopped | known | camera_failed | camera_lost | crashed
+        self.detected_known: List[str] = []
+        self.paused_until = 0.0
+        self._look_until = 0.0
+        self.incident: Optional[Incident] = None
+        self.frame_count = 0
+        self._latest_frame: Optional[np.ndarray] = None
+        self._frame_id = 0
+        self._last_frame_at = time.monotonic()
+        self._confirmed_no_face_frames = 0
+        self._announced_person = False
+        self._last_tamper_alert: Optional[float] = None
+        self.person_detector.reset_confirmation()
+        self.person_detector.tracked_persons.clear()
+        if self.face_recognizer:
+            self.face_recognizer.reset_voting()
+        self.motion_detector.reset()
+        self.tamper_detector.reset()
+        self.movement.reset()
+        self.engine.reset()
+        self._last_intruder_at: Optional[float] = None
+        self._engine_alert_level = 0  # highest alert sent for the current engine start
+
+    def stop(self):
+        self._stop.set()
+
+    @property
+    def stopped(self) -> bool:
+        return self._stop.is_set()
+
+    def latest_frame(self) -> Tuple[Optional[np.ndarray], int]:
+        with self._frame_lock:
+            return self._latest_frame, self._frame_id
+
+    # ------------------------------------------------------------------
+    # Image preparation
+    # ------------------------------------------------------------------
 
     def adjust_brightness(self, frame: np.ndarray) -> np.ndarray:
         if self.config.brightness_mode == 'off':
@@ -1808,330 +2050,217 @@ class VehicleSentry:
             return cv2.cvtColor(enhanced_lab, cv2.COLOR_LAB2BGR)
         return frame
 
-    def handle_known_person(self, names: List[str], confidence: float, frame: np.ndarray):
-        """Handle known person(s) detected - pause monitoring instead of stopping"""
-        names_str = ', '.join(n.upper() for n in names)
-        self.logger.info(f"KNOWN PERSON(S): {names_str} (confidence: {confidence:.2f})")
+    def _upright(self, frame: np.ndarray) -> np.ndarray:
+        return cv2.rotate(frame, cv2.ROTATE_180) if self.config.rotate_180 else frame
 
-        person_count = len(self.person_detector.tracked_persons)
-        for name in names:
-            self.snapshot_manager.save_snapshot(frame, person_count, is_known=True, person_name=name)
+    # ------------------------------------------------------------------
+    # Events
+    # ------------------------------------------------------------------
 
-        # Pause sentry for cooldown period instead of stopping
-        self.paused_until = datetime.now() + timedelta(seconds=self.config.known_person_cooldown)
-        self.logger.info(f"Sentry paused for {self.config.known_person_cooldown}s")
+    def _alert(self, title: str, text: str, level: Optional[int] = None, **attachments):
+        facts = "\n".join(filter(None, [self.engine.describe(), self.movement.describe()]))
+        self.outbox.send(title, text, level, location=facts, **attachments)
 
-    def _send_alerts_async(self, snapshot_path, person_count, threat):
-        """Fire email + Discord alerts on a background thread so SMTP/Discord
-        latency (seconds over cellular) doesn't pause the detection loop."""
-        def _send():
+    def _record(self, trigger: str):
+        if self.video_recorder is not None:
+            self.video_recorder.start_recording(trigger)
+
+    def _incident_active(self) -> bool:
+        return self.incident is not None and time.monotonic() < self.incident.until
+
+    def _handle_intruder(self, frame: np.ndarray, persons: int, face_seen: bool):
+        """Someone who isn't recognized: record, alert, then assess."""
+        self.logger.warning(f"ALERT: unrecognized person(s): {persons} (face seen: {face_seen})")
+        now = time.monotonic()
+        # Someone who simply stays is the same event: space the full alerts out
+        # (90s, 4.5min, then every 13.5min by default) and send fewer clips
+        previous = self.incident
+        repeat = min(previous.repeat + 1, 2) if previous and now - previous.until < 60 else 0
+        self.incident = incident = Incident(
+            until=now + self.config.unknown_cooldown_seconds * 3 ** repeat, last_check=now,
+            persons=persons, repeat=repeat, recheck_s=self.config.recheck_seconds * 2 ** repeat,
+            clips_allowed=min(self.config.recording_upload_clips, 1 if repeat else 99))
+        self._last_intruder_at = now
+        self._record('unknown' if face_seen else 'no_face')
+        if face_seen:
+            self.hooks.say("unknown_person", "Unknown person detected. Running threat analysis.")
+        else:
+            self.hooks.say("person_no_face", "Person detected. Unable to identify. Running threat analysis.")
+        self._announced_person = False
+
+        snapshot = self.snapshot_manager.save_snapshot(frame, persons)
+        who = "Someone" if persons == 1 else f"{persons} people"
+        # The first alert goes out now. Email, the slower channel, waits for the
+        # assessment so each incident is one message there, not two.
+        first_channel = 'discord' if 'discord' in self.outbox.channels else None
+        self._alert(f"{who} in the {VEHICLE}",
+                    "Not recognized. Recording now, assessment to follow.",
+                    image=snapshot, only=first_channel)
+        self._assess(incident, snapshot, first=True)
+
+    def _follow_up(self, frame: np.ndarray, persons: int, moving: bool):
+        """Someone is still there during an incident: keep recording, and alert
+        again only if it gets worse."""
+        incident = self.incident
+        self._last_intruder_at = time.monotonic()
+        if moving:  # hours of someone sitting still would push out the first clips
+            self._record('ongoing')
+
+        incident.extra_person_frames = (
+            incident.extra_person_frames + 1 if persons > incident.persons else 0)
+        if incident.extra_person_frames >= 3:
+            incident.persons = persons
+            incident.extra_person_frames = 0
+            snapshot = self.snapshot_manager.save_snapshot(frame, persons)
+            self._alert(f"Now {persons} people in the {VEHICLE}", "Another person has appeared.",
+                        image=snapshot)
+
+        now = time.monotonic()
+        if not incident.analyzing and now - incident.last_check >= incident.recheck_s:
+            incident.last_check = now
+            self._assess(incident, self.snapshot_manager.save_snapshot(frame, persons), first=False)
+
+    def _assess(self, incident: Incident, snapshot: Path, first: bool):
+        """Have Claude judge a snapshot, off the detection loop."""
+        incident.analyzing = True
+        run = self._stop
+
+        def work():
             try:
-                self._send_alert_email(snapshot_path, person_count, threat)
-                self._send_discord_alert(snapshot_path, person_count, threat)
+                threat = self.threat_analyzer.analyze_threat(snapshot, self.engine.describe())
+                self._assessed(incident, snapshot, threat, first, run)
             except Exception as e:
-                self.logger.error(f"Async alert send failed: {e}")
-        threading.Thread(target=_send, daemon=True).start()
+                self.logger.error(f"Threat assessment failed: {e}")
+            finally:
+                incident.analyzing = False
+        threading.Thread(target=work, name="sentry-assess", daemon=True).start()
 
-    def handle_unknown_person(self, frame: np.ndarray, track_ids: List[int]):
-        """Handle unknown person(s) detected"""
-        self.logger.warning(f"ALERT: UNKNOWN PERSON(S) DETECTED! (tracks: {track_ids})")
+    def _assessed(self, incident: Incident, snapshot: Path, threat: ThreatAssessment,
+                  first: bool, run: threading.Event):
+        if self.engine.started_at is not None:
+            threat.threat_level = 10  # whatever the photo shows, they started the car
+        level = threat.threat_level
+        if threat.error:
+            if not first:
+                return
+            if 'email' in self.outbox.channels:
+                self._alert(f"Unrecognized person in the {VEHICLE}",
+                            "The AI assessment wasn't available. Photo attached.",
+                            image=snapshot, only='email')
+        elif first:
+            incident.level = level
+            self._alert(threat.description, threat.reasoning, level, image=snapshot, only='email')
+            self._alert(f"Threat level {level}/10 ({severity(level)})",
+                        f"**{threat.description}**\n{threat.reasoning}", level, only='discord')
+        elif level >= incident.level + 2 or (level >= 7 > incident.level):
+            self.logger.warning(f"Threat rose from {incident.level} to {level}")
+            incident.level = level
+            self._alert(f"Getting worse: threat level {level}/10",
+                        f"{threat.description}\n{threat.reasoning}", level, image=snapshot)
+        else:
+            return
+        self.hooks.status("unknown_person", None if threat.error else threat)
+        if not run.is_set():  # the owner may have been recognized meanwhile
+            self.hooks.deterrent(threat)
 
-        # Start video recording FIRST — threat analysis + email + Discord
-        # take seconds over cellular, and those are the seconds that matter.
-        if self.video_recorder is not None:
-            self.video_recorder.start_recording('unknown')
+    def _handle_known(self, names: List[str], confidence: float, frame: np.ndarray):
+        self.logger.info(f"KNOWN PERSON(S): {', '.join(names)} (confidence: {confidence:.2f})")
+        for name in names:
+            self.snapshot_manager.save_snapshot(frame, len(names), is_known=True, person_name=name)
+        self.hooks.status(f"known: {', '.join(names)}")
+        if self.config.known_person_stops:
+            self.detected_known = names
+            self.end_reason = 'known'
+            self.stop()  # before speaking, so no deterrent follows the welcome
+        else:
+            self.paused_until = time.monotonic() + self.config.known_person_cooldown
+            self.logger.info(f"Sentry paused for {self.config.known_person_cooldown}s")
+        self.hooks.welcome(names)
 
-        person_count = len(track_ids)
-        snapshot_path = self.snapshot_manager.save_snapshot(frame, person_count, is_known=False)
-
-        # Run AI threat analysis on the snapshot
-        threat = self.threat_analyzer.analyze_threat(snapshot_path)
-
-        # Email + Discord fire in the background (don't block detection)
-        self._send_alerts_async(snapshot_path, person_count, threat)
-
-        # Set global unknown cooldown to prevent repeat alerts
-        self.unknown_paused_until = datetime.now() + timedelta(seconds=self.config.unknown_cooldown_seconds)
-        self.logger.info(f"Unknown alert cooldown: {self.config.unknown_cooldown_seconds}s")
-
-    def handle_person_no_face(self, frame: np.ndarray, track_ids: List[int]):
-        """Person detected but face voting timed out or no face visible"""
-        self.logger.info(f"Person detected, face not identifiable (tracks: {track_ids})")
-
-        # Start video recording FIRST (see handle_unknown_person)
-        if self.video_recorder is not None:
-            self.video_recorder.start_recording('no_face')
-
-        person_count = len(track_ids)
-        snapshot_path = self.snapshot_manager.save_snapshot(frame, person_count, is_known=False)
-
-        # Run AI threat analysis
-        threat = self.threat_analyzer.analyze_threat(snapshot_path)
-
-        # Treat as unknown — email + Discord fire in the background
-        self._send_alerts_async(snapshot_path, person_count, threat)
-
-        # Set unknown cooldown
-        self.unknown_paused_until = datetime.now() + timedelta(seconds=self.config.unknown_cooldown_seconds)
-        self.logger.info(f"Unknown alert cooldown: {self.config.unknown_cooldown_seconds}s")
+    def _check_engine(self):
+        """Report the engine being started while armed (needs a VITALS Hub)."""
+        self.engine.update()
+        started = self.engine.started_at
+        if started is None:
+            self._engine_alert_level = 0
+            return
+        now = time.monotonic()
+        stranger = (self._last_intruder_at is not None
+                    and now - self._last_intruder_at < self.INTRUDER_MEMORY_S)
+        if stranger:
+            level, title = 10, f"STRANGER STARTED THE {VEHICLE.upper()}"
+            text = "The engine was started with an unrecognized person in the car."
+        elif now - started >= self.ENGINE_GRACE_S:
+            level, title = 8, f"The {VEHICLE} was started"
+            text = "Sentry is on and nobody has been recognized."
+        else:
+            return
+        if level <= self._engine_alert_level or self.stopped:
+            return
+        self._engine_alert_level = level
+        self.logger.warning(f"ALERT: engine started while armed (level {level})")
+        self._record('engine')
+        frame, _ = self.latest_frame()
+        snapshot = None
+        if frame is not None:
+            snapshot = self.snapshot_manager.save_snapshot(self._upright(frame), 0)
+        self._alert(title, text, level, image=snapshot)
+        assessment = ThreatAssessment(level, "Engine started while armed", text,
+                                      "Shut the engine off and get out of the vehicle now. You are "
+                                      "being recorded, and the owner has been alerted.")
+        self.hooks.status("engine_started", assessment)
+        self.hooks.deterrent(assessment)
+        if self.incident is not None:
+            self.incident.level = max(self.incident.level, level)
 
     def _tamper_cooldown_active(self) -> bool:
-        """Return True if a tamper alert was sent recently."""
-        if self._last_tamper_alert is None:
-            return False
-        elapsed = (datetime.now() - self._last_tamper_alert).total_seconds()
-        return elapsed < self.config.tamper_cooldown_seconds
+        return (self._last_tamper_alert is not None
+                and time.monotonic() - self._last_tamper_alert < self.config.tamper_cooldown_seconds)
 
-    def handle_tamper_alert(self, tamper_type: str, snapshot_path: Optional[Path] = None):
-        """Handle a tamper event (disconnect or obstruction).
+    def _handle_tamper(self, title: str, text: str, snapshot: Optional[Path] = None):
+        self.logger.warning(f"TAMPER ALERT: {title}")
+        self._last_tamper_alert = time.monotonic()
+        self._alert(title, text, 10, image=snapshot)
+        self.hooks.status("tamper", ThreatAssessment(10, title, text))
+        self.hooks.say("tamper_detected", "Potential tampering detected. Treating as unknown threat.")
 
-        Creates a level-10 ThreatAssessment and sends email + Discord alerts.
-        """
-        self.logger.warning(f"TAMPER ALERT: {tamper_type} detected")
-        self._last_tamper_alert = datetime.now()
+    # ------------------------------------------------------------------
+    # Clips
+    # ------------------------------------------------------------------
 
-        threat = ThreatAssessment(
-            threat_level=10,
-            description=f"Camera {tamper_type} - potential tampering",
-            reasoning=(
-                f"Camera {tamper_type} detected while sentry was active. "
-                "Treating as unknown threat."
-            ),
-        )
-
-        # Start video recording FIRST for obstruction events (camera still works)
-        if tamper_type == 'obstruction' and self.video_recorder is not None:
-            self.video_recorder.start_recording('tamper')
-
-        if snapshot_path is not None:
-            self._send_alerts_async(snapshot_path, 0, threat)
-        else:
-            threading.Thread(
-                target=self._send_tamper_alert_no_image,
-                args=(tamper_type, threat), daemon=True
-            ).start()
-
-    def _send_tamper_alert_no_image(self, tamper_type: str, threat: ThreatAssessment):
-        """Send tamper email + Discord without a snapshot (camera is dead)."""
-        est_time = datetime.now(ZoneInfo("America/New_York"))
-        timestamp = est_time.strftime("%m/%d/%Y %I:%M:%S %p EST")
-
-        # --- Email ---
-        if self.config.email_sender and self.config.email_app_password:
-            try:
-                subject = f"[CRITICAL] MUSTANG TAMPER ALERT: Camera {tamper_type} - {timestamp}"
-                email_body = (
-                    f"VIVIAN Sentry System - TAMPER ALERT\n\n"
-                    f"THREAT ASSESSMENT:\n"
-                    f"{'=' * 40}\n"
-                    f"Level: 10/10 (CRITICAL)\n"
-                    f"Type: Camera {tamper_type}\n\n"
-                    f"Analysis: {threat.reasoning}\n"
-                    f"{'=' * 40}\n\n"
-                    f"Time: {timestamp}\n"
-                    f"Location: 1969 Mustang Interior (Dashboard Camera)\n\n"
-                    f"No snapshot available - camera was not producing frames."
-                )
-                msg = EmailMessage()
-                msg["From"] = self.config.email_sender
-                msg["To"] = self.config.email_recipient
-                msg["Subject"] = subject
-                msg.set_content(email_body)
-
-                with smtplib.SMTP(self.config.email_smtp_server, self.config.email_smtp_port) as server:
-                    server.starttls()
-                    server.login(self.config.email_sender, self.config.email_app_password)
-                    server.send_message(msg)
-                self.logger.info(f"Tamper alert email sent to {self.config.email_recipient}")
-            except Exception as e:
-                self.logger.error(f"Failed to send tamper alert email: {e}")
-
-        # --- Discord ---
-        if self.config.discord_webhook_url:
-            try:
-                embed = {
-                    "title": f"TAMPER ALERT - Camera {tamper_type}",
-                    "description": (
-                        f"**Level:** 10/10 (CRITICAL)\n"
-                        f"**Type:** Camera {tamper_type}\n"
-                        f"**Analysis:** {threat.reasoning}"
-                    ),
-                    "color": 0x8B0000,  # Dark red
-                    "fields": [
-                        {"name": "Time", "value": timestamp, "inline": True},
-                        {"name": "Location", "value": "1969 Mustang Interior", "inline": True},
-                    ],
-                    "footer": {"text": "VIVIAN Sentry System"},
-                }
-                resp = requests.post(
-                    self.config.discord_webhook_url,
-                    json={"embeds": [embed]},
-                    timeout=15,
-                )
-                if resp.status_code in (200, 204):
-                    self.logger.info("Tamper Discord alert sent successfully")
-                else:
-                    self.logger.error(f"Discord webhook returned {resp.status_code}: {resp.text}")
-            except Exception as e:
-                self.logger.error(f"Failed to send tamper Discord alert: {e}")
-
-    def _send_alert_email(self, snapshot_path: Path, person_count: int = 1,
-                          threat: Optional[ThreatAssessment] = None):
-        if not self.config.email_sender or not self.config.email_app_password:
-            self.logger.warning("Email credentials not configured - skipping email alert")
+    def _clip_saved(self, path: Path, frames: int):
+        """Runs on the recorder's writer thread once a clip is complete."""
+        incident = self.incident
+        if incident is not None:
+            if incident.clips_sent >= incident.clips_allowed:
+                return
+            incident.clips_sent += 1
+        elif self.config.recording_upload_clips <= 0:
             return
+        if 'discord' in self.outbox.channels:
+            threading.Thread(target=self._send_clip, args=(path, frames), daemon=True).start()
 
+    def _send_clip(self, path: Path, frames: int):
+        """Compress a clip small enough to post, and send it off the car."""
+        small = path.with_suffix('.mp4')
         try:
-            est_time = datetime.now(ZoneInfo("America/New_York"))
-            timestamp = est_time.strftime("%m/%d/%Y %I:%M:%S %p EST")
-
-            if threat and not threat.error:
-                if self.config.threat_analysis_diagnostic_mode:
-                    subject = f"[DIAGNOSTIC] MUSTANG SENTRY TEST - {timestamp}"
-                    email_body = (
-                        f"VIVIAN Sentry System - AI Diagnostic Mode\n\n"
-                        f"DIAGNOSTIC TEST RESULT:\n"
-                        f"{'=' * 40}\n"
-                        f"Status: AI Analysis Working Correctly\n"
-                        f"Mode: Diagnostic Test\n\n"
-                        f"What the AI sees:\n"
-                        f"{threat.reasoning}\n"
-                        f"{'=' * 40}\n\n"
-                        f"Time: {timestamp}\n"
-                        f"Location: 1969 Mustang Interior (Dashboard Camera)\n\n"
-                        f"NOTE: This is a DIAGNOSTIC test. Threat assessment is disabled.\n"
-                        f"Photo attached below."
-                    )
-                else:
-                    level = threat.threat_level
-                    severity = "LOW" if level <= 3 else "MODERATE" if level <= 6 else "HIGH" if level <= 8 else "CRITICAL"
-                    indicator = "[LOW]" if level <= 3 else "[MODERATE]" if level <= 6 else "[HIGH]" if level <= 8 else "[CRITICAL]"
-                    subject = f"{indicator} MUSTANG ALERT: THREAT LEVEL {level}/10 - {timestamp}"
-                    email_body = (
-                        f"VIVIAN Sentry System - 1969 Mustang Interior Alert\n\n"
-                        f"THREAT ASSESSMENT:\n"
-                        f"{'=' * 40}\n"
-                        f"Level: {level}/10 ({severity})\n"
-                        f"Status: {threat.description}\n\n"
-                        f"Analysis: {threat.reasoning}\n"
-                        f"{'=' * 40}\n\n"
-                        f"Persons detected: {person_count}\n"
-                        f"Time: {timestamp}\n"
-                        f"Location: 1969 Mustang Interior (Dashboard Camera)\n\n"
-                        f"Photo attached below."
-                    )
-            else:
-                subject = f"MUSTANG SECURITY EVENT: {timestamp}"
-                email_body = (
-                    f"VIVIAN Sentry System detected {person_count} unknown person(s).\n\n"
-                    f"Time: {timestamp}\n"
-                    f"Location: Vehicle Interior (Dashboard Camera)\n\n"
-                    f"Threat analysis unavailable.\n"
-                    f"Photo attached."
-                )
-
-            msg = EmailMessage()
-            msg["From"] = self.config.email_sender
-            msg["To"] = self.config.email_recipient
-            msg["Subject"] = subject
-            msg.set_content(email_body)
-
-            if snapshot_path.exists():
-                with open(snapshot_path, "rb") as f:
-                    image_data = f.read()
-                msg.add_attachment(
-                    image_data,
-                    maintype="image",
-                    subtype="jpeg",
-                    filename=snapshot_path.name
-                )
-
-            with smtplib.SMTP(self.config.email_smtp_server, self.config.email_smtp_port) as server:
-                server.starttls()
-                server.login(self.config.email_sender, self.config.email_app_password)
-                server.send_message(msg)
-
-            self.logger.info(f"Alert email sent to {self.config.email_recipient}")
-
-        except Exception as e:
-            self.logger.error(f"Failed to send alert email: {e}")
-
-    def _send_discord_alert(self, snapshot_path: Path, person_count: int = 1,
-                            threat: Optional[ThreatAssessment] = None):
-        if not self.config.discord_webhook_url:
-            self.logger.warning("Discord webhook URL not configured - skipping Discord alert")
+            subprocess.run(
+                ['nice', '-n', '15', 'ffmpeg', '-v', 'error', '-y', '-i', str(path),
+                 '-vf', 'scale=960:-2', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28',
+                 '-maxrate', '1500k', '-bufsize', '3000k', '-pix_fmt', 'yuv420p', '-threads', '2',
+                 '-movflags', '+faststart', '-fs', str(self.CLIP_MAX_BYTES), str(small)],
+                check=True, timeout=180, stdin=subprocess.DEVNULL, capture_output=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            self.logger.error(f"Could not compress {path.name}: {type(e).__name__}")
+            small.unlink(missing_ok=True)
             return
+        seconds = frames / max(self.config.recording_fps, 1)
+        self._alert("Video clip", f"{seconds:.0f} seconds. The full-quality copy is on the car.",
+                    video=small, only='discord')
 
-        try:
-            est_time = datetime.now(ZoneInfo("America/New_York"))
-            timestamp = est_time.strftime("%m/%d/%Y %I:%M:%S %p EST")
-
-            if threat and not threat.error:
-                if self.config.threat_analysis_diagnostic_mode:
-                    title = "DIAGNOSTIC - Sentry Test"
-                    color = 0x3498DB  # Blue
-                    description = (
-                        f"**Mode:** Diagnostic Test\n"
-                        f"**AI sees:** {threat.reasoning}"
-                    )
-                else:
-                    level = threat.threat_level
-                    if level <= 3:
-                        color = 0x2ECC71  # Green
-                        severity = "LOW"
-                    elif level <= 6:
-                        color = 0xF39C12  # Orange
-                        severity = "MODERATE"
-                    elif level <= 8:
-                        color = 0xE74C3C  # Red
-                        severity = "HIGH"
-                    else:
-                        color = 0x8B0000  # Dark red
-                        severity = "CRITICAL"
-
-                    title = f"MUSTANG ALERT - Threat Level {level}/10 ({severity})"
-                    description = (
-                        f"**Status:** {threat.description}\n"
-                        f"**Analysis:** {threat.reasoning}"
-                    )
-            else:
-                title = "MUSTANG SECURITY EVENT"
-                color = 0xF39C12  # Orange
-                description = "Threat analysis unavailable."
-
-            embed = {
-                "title": title,
-                "description": description,
-                "color": color,
-                "fields": [
-                    {"name": "Persons Detected", "value": str(person_count), "inline": True},
-                    {"name": "Time", "value": timestamp, "inline": True},
-                    {"name": "Location", "value": "1969 Mustang Interior", "inline": True},
-                ],
-                "footer": {"text": "VIVIAN Sentry System"},
-            }
-
-            # Attach snapshot as image in embed
-            if snapshot_path.exists():
-                embed["image"] = {"url": f"attachment://{snapshot_path.name}"}
-                with open(snapshot_path, "rb") as f:
-                    files = {"file": (snapshot_path.name, f, "image/jpeg")}
-                    payload = {"payload_json": json.dumps({"embeds": [embed]})}
-                    resp = requests.post(self.config.discord_webhook_url, data=payload, files=files, timeout=15)
-            else:
-                resp = requests.post(
-                    self.config.discord_webhook_url,
-                    json={"embeds": [embed]},
-                    timeout=15,
-                )
-
-            if resp.status_code in (200, 204):
-                self.logger.info("Discord alert sent successfully")
-            else:
-                self.logger.error(f"Discord webhook returned {resp.status_code}: {resp.text}")
-
-        except Exception as e:
-            self.logger.error(f"Failed to send Discord alert: {e}")
+    # ------------------------------------------------------------------
+    # Detection
+    # ------------------------------------------------------------------
 
     def process_frame(self, frame: np.ndarray) -> None:
         """
@@ -2146,200 +2275,159 @@ class VehicleSentry:
         self.frame_count += 1
         if self.frame_count % self.config.process_every_n_frames != 0:
             return
+        if time.monotonic() < self.paused_until:
+            return
 
-        frame = self.adjust_brightness(frame)
+        frame = self._upright(self.adjust_brightness(frame))
 
-        if self.config.rotate_180:
-            frame = cv2.rotate(frame, cv2.ROTATE_180)
-
-        # Check if paused (known person cooldown)
-        if self.paused_until is not None:
-            if datetime.now() < self.paused_until:
-                return
-            else:
-                self.logger.info("Known-person cooldown expired, resuming monitoring")
-                self.paused_until = None
-
-        # Check unknown person cooldown
-        if self.unknown_paused_until is not None:
-            if datetime.now() < self.unknown_paused_until:
-                return
-            else:
-                self.logger.info("Unknown-person cooldown expired, resuming monitoring")
-                self.unknown_paused_until = None
-                # Reset detection state for fresh start
-                self.person_detector.reset_confirmation()
-                self._confirmed_no_face_frames = 0
-                if self.face_recognizer:
-                    self.face_recognizer.reset_voting()
-
-        # Motion detection pre-filter
-        if not self.motion_detector.detect(frame):
-            if self.frame_count % 100 == 0:
-                self.logger.info(f"[frame {self.frame_count}] No motion detected")
+        # Motion only decides whether to START looking. Once someone has been seen,
+        # keep looking: a person sitting still is still there.
+        now = time.monotonic()
+        moving = self.motion_detector.detect(frame)
+        if not moving and now >= self._look_until:
             return
 
         # Person detection (YOLO + ByteTrack)
         detections, annotated_frame = self.person_detector.detect(frame)
-
+        confirmed = self.person_detector.confirm_detection(detections)
         if not detections:
-            self.person_detector.confirm_detection([])
             if self.face_recognizer:
-                self.face_recognizer.reset_voting()
+                self.face_recognizer.age_votes([])
+            if not any(self.person_detector.confirmation_buffer):
+                self._announced_person = False
             return
 
-        # Feed confirmation buffer (runs every frame)
-        confirmed = self.person_detector.confirm_detection(detections)
+        self._look_until = now + self.LOOK_AFTER_SEEN_S
 
         # Feed face voting buffer IN PARALLEL with confirmation
         face_result = None
         if self.face_recognizer is not None:
             face_result = self.face_recognizer.identify_all_persons(frame, detections)
-
-        # Log progress
-        hits = sum(self.person_detector.confirmation_buffer)
-        total = len(self.person_detector.confirmation_buffer)
-        if face_result is None and self.face_recognizer:
-            voting_status = {tid: len(buf) for tid, buf in self.face_recognizer.track_voting.items()}
+            votes = {tid: len(buf) for tid, buf in self.face_recognizer.track_voting.items()}
             self.logger.info(
                 f"[frame {self.frame_count}] {len(detections)}p | "
-                f"confirm {hits}/{total} ({'OK' if confirmed else 'wait'}) | "
-                f"votes {voting_status}"
-            )
-        elif face_result is not None:
-            self.logger.info(
-                f"[frame {self.frame_count}] {len(detections)}p | "
-                f"confirm {'OK' if confirmed else f'{hits}/{total}'} | "
-                f"voting RESOLVED"
-            )
+                f"{'confirmed' if confirmed else 'confirming'} | votes {votes}")
 
-        # Need BOTH confirmation AND face result to act
         if not confirmed:
             self._confirmed_no_face_frames = 0
             return
+        if not self._announced_person and not self._incident_active():
+            self._announced_person = True
+            self.hooks.say("person_detected", "Person detected. Running facial recognition.")
 
-        if self.face_recognizer is not None:
-            if face_result is None:
-                # Confirmed but still collecting face votes
-                # Check if we've been waiting too long with NO votes at all
-                has_any_votes = bool(self.face_recognizer.track_voting)
-                if not has_any_votes:
-                    self._confirmed_no_face_frames += 1
-                    if self._confirmed_no_face_frames >= self.config.face_voting_timeout_frames:
-                        # No face detected after timeout - treat as unidentifiable
-                        self.logger.info(
-                            f"No face detected after {self._confirmed_no_face_frames} confirmed frames - "
-                            f"treating as unidentifiable person"
-                        )
-                        new_track_ids = self.person_detector.get_new_track_ids(detections)
-                        if new_track_ids:
-                            self.handle_person_no_face(annotated_frame, new_track_ids)
-                        self._confirmed_no_face_frames = 0
-                        self.person_detector.reset_confirmation()
-                        return
-                else:
-                    self._confirmed_no_face_frames = 0
-                return
+        persons = len(detections)
+        known = face_result['known_names'] if face_result else []
+        unrecognized = face_seen = False
 
-            # Both confirmed and voting resolved - check cooldown then act
-            new_track_ids = self.person_detector.get_new_track_ids(detections)
-            if not new_track_ids:
-                self.logger.info("All tracks already alerted recently, skipping")
-                return
-
-            avg_confidence = np.mean([
-                r['confidence'] for r in face_result['all_results'].values()
-            ]) if face_result['all_results'] else 0.0
-
-            self.logger.info(f"RESULT: known={face_result['known_names']}, unknown={face_result['unknown_track_ids']}")
-
-            if face_result['has_known']:
-                # An unknown track resolved in the SAME batch used to be
-                # discarded entirely: the known-person branch ran, sentry stood
-                # down (known_person_stops), and the stranger standing next to
-                # the owner got no snapshot, no threat analysis and no alert.
-                # Alert on them first, and only stand down once no unknown
-                # tracks remain.
-                unknown_tids = face_result['unknown_track_ids'] or []
-                if unknown_tids:
-                    self.logger.warning(
-                        f"Known person present alongside unknown track(s) "
-                        f"{unknown_tids} — alerting before standing down"
-                    )
-                    self.handle_unknown_person(annotated_frame, unknown_tids)
-
-                self.handle_known_person(
-                    face_result['known_names'],
-                    avg_confidence,
-                    annotated_frame
-                )
-                self.logger.log_detection(
-                    len(detections),
-                    np.mean([d['confidence'] for d in detections]),
-                    ','.join(face_result['known_names']),
-                    avg_confidence,
-                    new_track_ids
-                )
-                if self.config.known_person_stops and not unknown_tids:
-                    self.running = False
-            else:
-                unknown_tids = face_result['unknown_track_ids'] or new_track_ids
-                self.handle_unknown_person(annotated_frame, unknown_tids)
-                self.logger.log_detection(
-                    len(detections),
-                    np.mean([d['confidence'] for d in detections]),
-                    'Unknown',
-                    avg_confidence,
-                    new_track_ids
-                )
-
-            # Timed-out tracks that were NOT already dispatched above. A
-            # timed-out track lands in unknown_track_ids too, so without this
-            # guard it ran the whole pipeline twice — two snapshots, two Claude
-            # vision calls billed and serialized on this thread, two emails, two
-            # Discord posts and two deterrents queued behind the TTS lock.
-            for tid, res in face_result['all_results'].items():
-                if res.get('timed_out') and tid in new_track_ids \
-                        and tid not in unknown_tids:
-                    self.handle_person_no_face(annotated_frame, [tid])
-
-        else:
-            # No face recognition - act on confirmation alone
-            new_track_ids = self.person_detector.get_new_track_ids(detections)
-            if not new_track_ids:
-                return
-            self.handle_unknown_person(annotated_frame, new_track_ids)
+        if self.face_recognizer is None:
+            unrecognized = True  # can't tell, so treat everyone as unknown
+        elif face_result is not None:
+            self._confirmed_no_face_frames = 0
+            unrecognized = bool(face_result['unknown_track_ids'])
+            face_seen = any(not r.get('timed_out') and not r['identified']
+                            for r in face_result['all_results'].values())
+            self.logger.info(f"RESULT: known={known}, unknown={face_result['unknown_track_ids']}")
             self.logger.log_detection(
-                len(detections),
-                np.mean([d['confidence'] for d in detections]),
-                'Degraded',
-                0.0,
-                new_track_ids
-            )
+                persons, float(np.mean([d['confidence'] for d in detections])),
+                ','.join(known) or 'Unknown',
+                float(np.mean([r['confidence'] for r in face_result['all_results'].values()])),
+                list(face_result['all_results']))
+        elif self.face_recognizer.track_voting:
+            self._confirmed_no_face_frames = 0
+        else:
+            # Confirmed, but no face has been visible at all
+            self._confirmed_no_face_frames += 1
+            if self._confirmed_no_face_frames >= self.config.face_voting_timeout_frames:
+                self._confirmed_no_face_frames = 0
+                unrecognized = True
+
+        # A stranger beside the owner still gets an alert, before standing down
+        if self._incident_active():
+            if not known:
+                self._follow_up(annotated_frame, persons, moving)
+        elif unrecognized:
+            self._handle_intruder(annotated_frame, max(1, persons - len(known)), face_seen)
+        if known:
+            confidence = float(np.mean([r['confidence'] for r in face_result['all_results'].values()
+                                        if r['identified']]))
+            self._handle_known(known, confidence, annotated_frame)
 
     def periodic_maintenance(self, force: bool = False):
         """Hourly cleanup. Pass force=True at startup: the hourly gate meant a
         sentry run shorter than an hour never cleaned up at all, so disk use
         only ever grew on typical arm/disarm cycles."""
-        now = datetime.now()
-        if force or (now - self.last_cleanup).total_seconds() > 3600:
+        now = time.monotonic()
+        if force or now - self.last_cleanup > 3600:
+            self.last_cleanup = now
             self.snapshot_manager.cleanup_old_snapshots()
             self.person_detector.cleanup_old_tracks()
-            self.last_cleanup = now
 
-    def _setup_signal_handlers(self):
-        """Register signal handlers for clean shutdown"""
-        def handle_signal(signum, frame):
-            sig_name = signal.Signals(signum).name
-            self.logger.info(f"Received {sig_name} - shutting down gracefully...")
-            self.running = False
+    # ------------------------------------------------------------------
+    # Threads and main loop
+    # ------------------------------------------------------------------
 
-        signal.signal(signal.SIGTERM, handle_signal)
-        signal.signal(signal.SIGINT, handle_signal)
+    def _camera_loop(self, run: threading.Event):
+        """Reads the camera continuously and feeds the recorder, whatever the
+        detection loop is busy with."""
+        interval = 1.0 / max(self.config.recording_fps, 1.0)
+        next_recorded = 0.0
+        while not run.is_set():
+            try:
+                ret, frame = self.watchdog.read_frame()
+                if not ret or frame is None or frame.size == 0:
+                    run.wait(0.01)
+                    continue
+                now = time.monotonic()
+                with self._frame_lock:
+                    self._latest_frame = frame
+                    self._frame_id += 1
+                    self._last_frame_at = now
+                self.watchdog.adapt_to_light(frame)
+                # Throttled to the recording rate, or clips play in slow motion
+                if self.video_recorder is not None and self.video_recorder.is_recording \
+                        and now >= next_recorded:
+                    next_recorded = max(next_recorded + interval, now)
+                    self.video_recorder.feed_frame(self._upright(frame).copy())
+            except Exception as e:
+                self.logger.error(f"Camera thread error: {e}")
+                run.wait(0.1)
+
+    def _monitor_loop(self, run: threading.Event):
+        """Once a second: is the camera still alive, and is the car still here?"""
+        moving = False
+        next_update = 0.0
+        while not run.wait(1.0):
+            try:
+                if self.video_recorder is not None:
+                    self.video_recorder.poll()
+
+                dark_for = time.monotonic() - self._last_frame_at
+                if dark_for > self.config.camera_lost_alert_seconds and not self._tamper_cooldown_active():
+                    self._handle_tamper("Camera lost", f"No picture for {dark_for:.0f} seconds while "
+                                                       "armed. It may have been unplugged.")
+
+                self._check_engine()
+
+                if self.config.movement_enabled and self.movement.update():
+                    now = time.monotonic()
+                    speed = f"About {self.movement.speed_mph:.0f} mph."
+                    if not moving:
+                        moving = True
+                        self.logger.warning("ALERT: the car is moving while armed")
+                        self._record('moving')
+                        self._alert(f"The {VEHICLE} is moving", f"It has left where it was parked. {speed}", 10)
+                        self.hooks.status("moving", ThreatAssessment(10, "Car is moving", speed))
+                        next_update = now + self.config.movement_update_seconds
+                    elif now >= next_update:
+                        next_update = now + self.config.movement_update_seconds
+                        self._alert("Still moving", speed, 10, only=(
+                            'discord' if 'discord' in self.outbox.channels else None))
+            except Exception as e:
+                self.logger.error(f"Monitor error: {e}")
 
     def run(self):
-        """Main detection loop"""
-        self._setup_signal_handlers()
+        """Watch until stopped. self.end_reason says why it ended."""
+        run = self._stop
         self.logger.info("Starting Vehicle Sentry System Mk3 (with AI Threat Analysis)...")
 
         # Reclaim disk before arming, not an hour in — most runs are shorter
@@ -2350,104 +2438,102 @@ class VehicleSentry:
             self.logger.error(f"Startup maintenance failed: {e}")
 
         if self.watchdog.initialize_camera() is None:
-            self.logger.error("Failed to initialize camera - exiting")
+            self.end_reason = 'camera_failed'
             return
 
-        # Camera warm-up
-        self.logger.info("Camera warming up (2 seconds)...")
-        warmup_frames = 0
-        warmup_start = time.time()
-        while time.time() - warmup_start < 2.0:
-            ret, _ = self.watchdog.read_frame()
-            if ret:
-                warmup_frames += 1
-            time.sleep(0.05)
-        self.logger.info(f"Warm-up complete ({warmup_frames} frames)")
-
-        self.running = True
-        self.motion_detector.start_time = time.time()
-        self.logger.info("Sentry system active. Monitoring for persons...")
-        self.logger.info(f"Motion warmup: bypassing motion filter for {self.config.motion_warmup_seconds}s")
-
-        # Throttle recorder feeding to the recording fps (camera runs ~30fps;
-        # unthrottled feeding overflows the writer queue -> slow-motion clips)
-        rec_interval = 1.0 / max(self.config.recording_fps, 1.0)
-        last_rec_feed = 0.0
-
+        threads = []
         try:
-            while self.running:
-                ret, frame = self.watchdog.read_frame()
+            try:
+                # Keep only the newest frame, so read_frame() is never stale
+                self.watchdog.camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
 
-                # Enforce the recording duration limit every iteration, not just
-                # when a frame is fed — the paths below `continue` past
-                # feed_frame(), which would latch a recording on forever.
-                if self.video_recorder is not None:
-                    self.video_recorder.poll()
+            self.logger.info("Camera warming up (2 seconds)...")
+            warmup_end = time.monotonic() + 2.0
+            warmup_frames = 0
+            while time.monotonic() < warmup_end and not run.is_set():
+                ok, frame = self.watchdog.read_frame()
+                warmup_frames += ok
+                if ok:
+                    self.watchdog.adapt_to_light(frame)
+                time.sleep(0.05)
+            if run.is_set():
+                return
+            if not warmup_frames:
+                self.end_reason = 'camera_failed'
+                return
 
-                if not ret:
-                    if not self.watchdog.check_health():
-                        self.logger.warning("Camera unhealthy - Loss of camera feed detected")
-                        # Tamper: alert immediately on camera loss (before recovery attempts)
-                        if not self._tamper_cooldown_active():
-                            self.handle_tamper_alert('disconnect')
-                        # Now attempt recovery
-                        if not self.watchdog.attempt_recovery():
-                            self.logger.error("Camera recovery failed - waiting before retry")
-                            time.sleep(self.config.watchdog_retry_delay)
-                            continue
-                        # Reset motion detector and tamper detector after camera recovery
-                        self.motion_detector.reset()
-                        self.tamper_detector.reset()
-                    else:
-                        time.sleep(0.01)
-                        continue
-
-                # Validate frame before processing
-                if frame is None or frame.size == 0:
-                    self.logger.warning("Empty frame received, skipping")
-                    continue
-
-                # Tamper: obstruction check every N frames
-                if self.frame_count % self.config.tamper_obstruction_check_interval == 0:
-                    if self.tamper_detector.check_frame(frame):
-                        if not self._tamper_cooldown_active():
-                            # Save the suspicious frame as evidence
-                            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-                            tamper_dir = self.snapshot_manager.unknown_dir
-                            snapshot_path = tamper_dir / f"tamper_obstruction_{timestamp}.jpg"
-                            cv2.imwrite(str(snapshot_path), frame)
-                            self.logger.info(f"Tamper snapshot saved: {snapshot_path}")
-                            self.handle_tamper_alert('obstruction', snapshot_path)
-                        self.tamper_detector.reset()
-
-                # Feed frame to video recorder (captures during cooldown too;
-                # throttled to recording fps)
-                _now = time.time()
-                if self.video_recorder is not None and _now - last_rec_feed >= rec_interval:
-                    last_rec_feed = _now
-                    rec_frame = frame
-                    if self.config.rotate_180:
-                        rec_frame = cv2.rotate(frame, cv2.ROTATE_180)
-                    self.video_recorder.feed_frame(rec_frame)
-
-                self.process_frame(frame)
-                self.periodic_maintenance()
-                time.sleep(0.01)
-
-        except Exception as e:
-            self.logger.error(f"Error in main loop: {e}")
-            self.logger.error(traceback.format_exc())
+            self._last_frame_at = time.monotonic()
+            self.motion_detector.start_time = time.monotonic()
+            for target in (self._camera_loop, self._monitor_loop):
+                threads.append(threading.Thread(target=target, args=(run,), daemon=True))
+                threads[-1].start()
+            self.logger.info("Sentry system active. Monitoring for persons...")
+            self.hooks.armed()
+            self._watch(run)
         finally:
-            self.running = False
+            run.set()
+            for thread in threads:
+                thread.join(timeout=2)
             if self.video_recorder is not None:
                 self.video_recorder.release()
             self.watchdog.release()
-            self.logger.info("Sentry system stopped")
+            self.logger.info(f"Sentry system stopped ({self.end_reason})")
 
-    def stop(self):
-        self.running = False
-        if self.video_recorder is not None:
-            self.video_recorder.release()
+    def _watch(self, run: threading.Event):
+        seen_id = -1
+        last_recovery = 0.0
+        errors = 0
+        while not run.is_set():
+            frame, frame_id = self.latest_frame()
+
+            if frame is None or frame_id == seen_id:
+                now = time.monotonic()
+                dark_for = now - self._last_frame_at
+                if dark_for > self.CAMERA_GIVE_UP_S:
+                    # This runs inside VIVIAN's wake callback. Retrying forever
+                    # left her deaf until the power was cut.
+                    self.logger.error(f"No camera for {dark_for:.0f}s - giving up")
+                    self.end_reason = 'camera_lost'
+                    return
+                if now - max(self._last_frame_at, last_recovery) > self.config.watchdog_timeout:
+                    self.logger.warning("Loss of camera feed detected")
+                    if self.watchdog.attempt_recovery():
+                        self.motion_detector.reset()
+                        self.tamper_detector.reset()
+                    last_recovery = time.monotonic()
+                else:
+                    run.wait(0.01)
+                continue
+            seen_id = frame_id
+
+            try:
+                self._check_obstruction(frame)
+                self.process_frame(frame)
+                self.periodic_maintenance()
+                errors = 0
+            except Exception as e:
+                # One bad frame must not quietly end the watch
+                errors += 1
+                self.logger.error(f"Frame error {errors}: {e}\n{traceback.format_exc()}")
+                if errors >= self.MAX_FRAME_ERRORS:
+                    self.end_reason = 'crashed'
+                    return
+                run.wait(0.1)
+
+    def _check_obstruction(self, frame: np.ndarray):
+        if self.frame_count % self.config.tamper_obstruction_check_interval != 0:
+            return
+        # Judged at the original brightness: brightened noise would hide a covered lens
+        gray = self.watchdog.undo_gamma(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+        if self.tamper_detector.check_frame(gray):
+            self.tamper_detector.reset()
+            if not self._tamper_cooldown_active():
+                self._record('tamper')
+                snapshot = self.snapshot_manager.save_snapshot(self._upright(frame), 0)
+                self._handle_tamper("Camera covered", "The picture has gone blank while armed. "
+                                                      "Something may be over the lens.", snapshot)
 
 
 # ============================================================================
@@ -2479,5 +2565,10 @@ if __name__ == "__main__":
         print(f"Snapshot saved to {out_path}")
         sys.exit(0)
 
-    sentry = VehicleSentry(config)
-    sentry.run()
+    with open(CONFIG_FILE) as f:
+        outbox = AlertOutbox(Path(__file__).parent / 'outbox', yaml.safe_load(f) or {})
+    sentry = VehicleSentry(config, outbox)
+    try:
+        sentry.run()
+    except KeyboardInterrupt:
+        pass

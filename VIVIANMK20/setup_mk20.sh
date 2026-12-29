@@ -1,7 +1,7 @@
 #!/bin/bash
-# VIVIAN Mk18 setup — run once on the Pi after copying this folder over.
+# VIVIAN Mk20 setup — run once on the Pi after copying this folder over.
 #
-#   bash setup_mk18.sh
+#   bash setup_mk20.sh
 #
 # Installs the Python dependencies (Anthropic SDK; Kokoro kept for fallback)
 # and downloads the Piper TTS binary + voice models. Existing Mk17 deps

@@ -58,6 +58,7 @@ section("Module imports")
 for mod in ["config", "memory", "audio_mute", "system_info", "hardware",
             "tts", "wake_word", "audio", "spotify_control", "assistant",
             "sentry_controller", "gps_controller", "crt_display",
+            "crt_canvas", "map_tiles", "mic_level", "weather_service", "vitals_controller",
             "spotify_display", "glass_server", "dashboard_server"]:
     try:
         importlib.import_module(mod)
@@ -136,6 +137,18 @@ try:
                      f"tools/eval_wakeword.py")
         except (TypeError, ValueError):
             fail(f"wake_word.threshold is not a number: {_w.get('threshold')!r}")
+        try:
+            _hp = float(_w.get("highpass_hz", 150.0))
+            if _hp == 0:
+                warn("wake_word.highpass_hz is 0 — wind/road rumble reaches "
+                     "the wake engine unfiltered")
+            elif 0 < _hp <= 400:
+                ok(f"highpass_hz {_hp:.0f} in a sane range")
+            else:
+                warn(f"highpass_hz {_hp:.0f} is unusually high — above ~400Hz "
+                     f"starts cutting real speech content")
+        except (TypeError, ValueError):
+            fail(f"wake_word.highpass_hz is not a number: {_w.get('highpass_hz')!r}")
     elif _engine == "porcupine":
         warn("wake_word.engine is 'porcupine' — the Picovoice account for this "
              "build was deleted and has no free tier, so activation will be "
@@ -178,7 +191,7 @@ try:
         ok(f"piper binary executable: {piper_bin.name}")
     else:
         fail(f"piper binary missing or not executable: {piper_bin} "
-             f"(run setup_mk18.sh)")
+             f"(run setup_mk20.sh)")
     profiles = tts_cfg.get("profiles") or {}
     if not profiles:
         warn("no tts.profiles configured — falling back to single-voice config")
@@ -189,7 +202,7 @@ try:
             ok(f"voice '{name}': {model.name} (+ .json)")
         else:
             missing = "model" if not model.exists() else "model .json sidecar"
-            fail(f"voice '{name}': missing {missing} -> {model} (run setup_mk18.sh)")
+            fail(f"voice '{name}': missing {missing} -> {model} (run setup_mk20.sh)")
 except Exception as e:
     fail(f"TTS asset check failed: {e}")
 

@@ -477,7 +477,6 @@
                     <span class="speed-unit">MPH</span>
                 </div>
                 <div class="speed-meta">
-                    <span>HDG <span id="headingVal">--</span>&deg;</span>
                     <span>ALT <span id="altVal">--</span> ft</span>
                 </div>
             </div>
@@ -648,7 +647,6 @@
             if (!gps) return;
 
             const speedEl = document.getElementById('speedVal');
-            const headingEl = document.getElementById('headingVal');
             const altEl = document.getElementById('altVal');
             const fixEl = document.getElementById('gpsFix');
             const satsEl = document.getElementById('gpsSats');
@@ -656,7 +654,6 @@
             const lonEl = document.getElementById('gpsLon');
 
             speedEl.textContent = gps.speed_mph !== null ? Math.round(gps.speed_mph) : '--';
-            headingEl.textContent = gps.track !== null ? Math.round(gps.track) : '--';
             altEl.textContent = gps.alt !== null ? Math.round(gps.alt * 3.281) : '--';
 
             if (gps.has_fix) {
@@ -686,7 +683,10 @@
         function updateSpotify(spotify) {
             const container = document.getElementById('spotifyContent');
             if (!spotify || !spotify.is_playing) {
-                container.innerHTML = '<div class="spotify-idle">Not playing</div>';
+                const status = spotify && spotify.status;
+                const idleText = status === 'auth' ? 'Login expired &mdash; run spotify_reauth.py'
+                    : status === 'offline' ? 'Spotify offline' : 'Not playing';
+                container.innerHTML = `<div class="spotify-idle">${idleText}</div>`;
                 return;
             }
             const progress = spotify.progress_ms || 0;

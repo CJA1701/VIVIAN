@@ -1,12 +1,15 @@
 import pvporcupine
 import pyaudio
 import numpy as np
+import scipy.signal
 import os
 import subprocess
 import sys
 import threading
 import time
 import logging
+
+import mic_level
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +81,36 @@ except AttributeError:      # older pvporcupine without the typed exceptions
     _LICENCE_ERRORS = ()
 
 
+class _StreamingHighpass:
+    """2nd-order Butterworth high-pass, filtering a continuous PCM stream in
+    fixed-size chunks without discontinuities at chunk boundaries (unlike
+    filtering each chunk independently, which resets the filter's internal
+    state every time and clicks at every boundary).
+
+    Exists specifically for wind/road noise: bench and quiet-cabin testing
+    never exercised anything like highway wind buffeting with the top down,
+    and that energy sits at low frequencies well below where speech carries
+    the information a wake-word model keys on.
+    """
+
+    def __init__(self, cutoff_hz: float, sample_rate: int):
+        self.enabled = cutoff_hz > 0
+        if not self.enabled:
+            return
+        nyquist = sample_rate / 2.0
+        normalized = min(0.99, cutoff_hz / nyquist)
+        self._b, self._a = scipy.signal.butter(2, normalized, btype='high')
+        self._zi = np.zeros(max(len(self._a), len(self._b)) - 1)
+
+    def apply(self, pcm_int16: np.ndarray) -> np.ndarray:
+        if not self.enabled or pcm_int16.size == 0:
+            return pcm_int16
+        filtered, self._zi = scipy.signal.lfilter(
+            self._b, self._a, pcm_int16.astype(np.float64), zi=self._zi
+        )
+        return np.clip(filtered, -32768, 32767).astype(np.int16)
+
+
 class _AudioStall(Exception):
     """Raised internally when the input stream delivers dead/frozen audio."""
 
@@ -100,6 +133,8 @@ class _WakeEngine:
     sample_rate = 16000
     frame_length = 512
     name = "base"
+    last_score = None    # latest frame: wake word score, ignoring the speech gate
+    last_speech = None   # latest frame: how sure the voice detector is, 0-1
 
     def process(self, frame) -> bool:
         raise NotImplementedError
@@ -213,6 +248,11 @@ class _OpenWakeWordEngine(_WakeEngine):
             raw = float(list(self._model.prediction_buffer[self._key])[-1])
         except (KeyError, IndexError):
             raw = score
+        self.last_score = raw
+        try:
+            self.last_speech = float(self._model.vad.prediction_buffer[-1])
+        except (AttributeError, IndexError):
+            self.last_speech = None
 
         if score >= self._threshold:
             logger.info(f"WAKE TRIGGER raw_score={raw:.3f} "
@@ -303,6 +343,18 @@ class WakeWordDetector:
             self.oww_vad = float(wcfg.get('vad_threshold', 0.5))
         except (TypeError, ValueError):
             self.oww_vad = 0.5
+        # Wind/road noise mitigation. Every quiet-cabin bench test this
+        # project has ever run — including scoring the owner's own recorded
+        # voice at 0.9+ — was done with the car off or idling. At highway
+        # speed with the top down the mic sits in open cabin airflow, and
+        # wind buffeting is loud, broadband, and concentrated at LOW
+        # frequencies — well below where speech carries the information a
+        # wake-word model keys on. A high-pass filter ahead of the wake
+        # engine cuts that rumble before it reaches the model. 0 disables it.
+        try:
+            self.highpass_hz = float(wcfg.get('highpass_hz', 150.0))
+        except (TypeError, ValueError):
+            self.highpass_hz = 150.0
         try:
             self.oww_patience = int(wcfg.get('patience', 1))
         except (TypeError, ValueError):
@@ -469,7 +521,8 @@ class WakeWordDetector:
         y = np.interp(xo, xp, x)
         return np.clip(y, -32768, 32767).astype(np.int16)
     
-    def listen(self, on_wake_callback, poll_callback=None, on_detect_callback=None):
+    def listen(self, on_wake_callback, poll_callback=None, on_detect_callback=None,
+               voice_log=None):
         """
         Listen for wake word or button press.
         Calls on_wake_callback when either is detected.
@@ -515,6 +568,14 @@ class WakeWordDetector:
                     f"Wake engine '{porcupine.name}' ready "
                     f"(target SR: {target_sr}Hz, frame length: {target_frame})"
                 )
+
+                # New instance per stream open: any discontinuity at reopen is
+                # harmless (happens long before any word that matters), and a
+                # fresh filter state avoids carrying stale history across a
+                # device swap or sample-rate change.
+                highpass = _StreamingHighpass(self.highpass_hz, target_sr)
+                if highpass.enabled:
+                    logger.info(f"Wind-noise high-pass filter active (cutoff {self.highpass_hz:.0f}Hz)")
                 
                 # Initialize PyAudio
                 pa = pyaudio.PyAudio()
@@ -547,6 +608,8 @@ class WakeWordDetector:
                 self._wd_armed.set()
 
                 # Process audio
+                if voice_log:
+                    voice_log.restart()
                 resampled_buf = np.empty(0, dtype=np.int16)
                 last_live_ts = time.monotonic()  # last time we saw real mic audio
                 prev_raw = None             # previous raw buffer (frozen-stream detection)
@@ -577,12 +640,17 @@ class WakeWordDetector:
                         last_live_ts = now_m
                         # Healthy frame — feed the liveness backstop too.
                         self._last_good_frame = now_m
+                        mic_level.publish(pcm_dev, device_sr)
                         recoveries = 0  # healthy audio — clear recovery streak
                         open_failures = 0
                         licence_failures = 0
 
-                    # Resample to Porcupine's expected rate
+                    # Resample to Porcupine's expected rate, then cut low-frequency
+                    # wind/road rumble before the wake engine ever sees the audio.
                     pcm_target = self._resample_int16_mono(pcm_dev, from_sr=device_sr, to_sr=target_sr)
+                    if voice_log:
+                        voice_log.hear(pcm_target)  # unfiltered: a filter can be added later, not removed
+                    pcm_target = highpass.apply(pcm_target)
                     if pcm_target.size:
                         resampled_buf = np.concatenate((resampled_buf, pcm_target))
                     
@@ -593,6 +661,8 @@ class WakeWordDetector:
                         
                         # Check for wake word
                         wake_detected = porcupine.process(frame)
+                        if voice_log and not wake_detected:
+                            voice_log.scored(porcupine.last_score, porcupine.last_speech)
                         
                         # Check for button press
                         button_pressed = self.hardware.is_button_pressed()
@@ -608,6 +678,9 @@ class WakeWordDetector:
                             else:
                                 trigger_type = "Button Press"
                             logger.info(f"[{trigger_type} Detected]")
+                            if voice_log and not poll_result:
+                                voice_log.triggered('wake' if wake_detected else 'button',
+                                                    porcupine.last_score)
 
                             # Kill the audio bleed FIRST. Teardown plus the
                             # settle sleep below take ~0.5s, and every

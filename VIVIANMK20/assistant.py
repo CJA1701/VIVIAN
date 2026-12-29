@@ -1,4 +1,4 @@
-# VIVIAN Mk18 assistant brain — Anthropic Claude Messages API with tool use.
+# VIVIAN Mk20 assistant brain — Anthropic Claude Messages API with tool use.
 #
 # Replaces the Mk17 OpenAI Chat Completions implementation. Public surface
 # is unchanged (Assistant(...), .process_request(), .sentry_requested) so
@@ -10,7 +10,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List
 import logging
 
 import anthropic
@@ -29,6 +29,10 @@ FAST_PATH_TOOLS = {
 
 MAX_TOOL_ITERATIONS = 6
 
+# Newer models think first and that counts toward this limit, so it is far above
+# what a spoken answer needs. The system prompt is what keeps answers short.
+MAX_TOKENS = 4000
+
 
 class Assistant:
     """Claude-powered assistant with tool use and server-side web search"""
@@ -45,7 +49,11 @@ class Assistant:
         # Sentry activation flag - checked by main.py after interaction
         self.sentry_requested = False
 
-        self.model = config.anthropic.get('model', 'claude-opus-4-8')
+        self.model = config.anthropic.get('model', 'claude-sonnet-5-6')
+        # How much the model thinks before answering. Optional, because Haiku 4.5
+        # rejects the setting; leave it out of config.yaml for that model.
+        effort = config.anthropic.get('effort')
+        self._request_options = {'output_config': {'effort': effort}} if effort else {}
         # SDK retries 429/5xx/connection errors automatically (max_retries).
         # Short timeout: a dead cellular zone should fail the interaction in
         # seconds (main.py speaks an error), not hang the wake loop.
@@ -70,28 +78,15 @@ class Assistant:
     # Tool definitions
     # ------------------------------------------------------------------
 
-    def _web_search_tool_type(self) -> str:
-        """Pick the web-search tool version the configured model supports.
-
-        The _20260209 'dynamic filtering' variant runs code execution under
-        the hood and only works on Opus 4.6+/Sonnet 4.6+/Fable 5. Haiku (and
-        older models) must use the basic _20250305 variant — otherwise the
-        API 400s on every request.
-        """
-        m = self.model
-        dynamic_ok = any(tag in m for tag in (
-            "opus-4-8", "opus-4-7", "opus-4-6", "sonnet-5", "sonnet-4-6", "fable-5"
-        ))
-        return "web_search_20260209" if dynamic_ok else "web_search_20250305"
-
     def _define_tools(self) -> List[Dict]:
         """Define tools Claude can call. Order is stable for prompt caching."""
         return [
             # Server-side tool: Anthropic runs the search, results come back
-            # with citations — replaces the old DuckDuckGo scraping. Version
-            # is model-dependent (see _web_search_tool_type).
+            # with citations — replaces the old DuckDuckGo scraping. The newer
+            # versions run code to trim results, which adds ~3000 tokens to
+            # every request and delays a spoken answer.
             {
-                "type": self._web_search_tool_type(),
+                "type": "web_search_20250305",
                 "name": "web_search",
                 "max_uses": 3,
             },
@@ -353,7 +348,7 @@ class Assistant:
             "remember_fact. Facts you've saved appear below. "
 
             "The current time is provided at the start of each user message. "
-            "Base location: Detroit, Michigan (use GPS for actual location). "
+            + self._base_location()
         )
 
         # Block 1 (persona + rules) is stable and carries the cache breakpoint.
@@ -567,7 +562,7 @@ class Assistant:
             buffer = buffer[m.end():]
         return sentences, buffer
 
-    def _stream_and_speak(self, messages: List[Dict]):
+    def _stream_and_speak(self, messages: List[Dict], system: List[Dict]):
         """Stream one model turn. Speak text sentences as they arrive (only
         on a pure text turn — tool turns emit no narration per the system
         prompt). Returns (final_message, spoke_any)."""
@@ -586,10 +581,11 @@ class Assistant:
             try:
                 with self.client.messages.stream(
                     model=self.model,
-                    max_tokens=500,
-                    system=self._build_system_blocks(),
+                    max_tokens=MAX_TOKENS,
+                    system=system,
                     tools=self.tools,
                     messages=messages,
+                    **self._request_options,
                 ) as stream:
                     for event in stream:
                         if event.type == "content_block_start" and \
@@ -635,6 +631,11 @@ class Assistant:
     # ------------------------------------------------------------------
     # Tool execution
     # ------------------------------------------------------------------
+
+    def _base_location(self) -> str:
+        weather = self.config.weather
+        place = ", ".join(filter(None, [weather.get('city'), weather.get('state')]))
+        return f"Base location: {place} (use GPS for actual location). " if place else ""
 
     def _handle_fast_path(self, name: str, args: Dict, user_prompt: str) -> None:
         """Execute a fast-path tool: act, optionally speak, end the turn."""
@@ -867,10 +868,14 @@ class Assistant:
         })
 
         last_tool_results: List[str] = []
+        # Built once per request: remembering a fact mid-request changes this text,
+        # and the API rejects the model's earlier thinking if the system prompt
+        # differs from the one it was written under.
+        system = self._build_system_blocks()
 
         for _ in range(MAX_TOOL_ITERATIONS):
             # Stream the turn — text sentences are spoken as they arrive.
-            response, spoke_any = self._stream_and_speak(messages)
+            response, spoke_any = self._stream_and_speak(messages, system)
 
             if response.stop_reason == "refusal":
                 logger.warning("Model refused the request")

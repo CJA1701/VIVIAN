@@ -99,7 +99,7 @@ glass:
 ```json
 {
   "type": "state",
-  "gps": {"speed_mph": 45.2, "track": 182, "has_fix": true, "sats_used": 8, "lat": 42.3314, "lon": -83.0458, "alt": 302},
+  "gps": {"speed_mph": 45.2, "track": 182, "has_fix": true, "sats_used": 8, "lat": 42.3314, "lon": -83.0458, "alt": 183},
   "music": {"is_playing": true, "track": "Hotel California", "artist": "Eagles", "progress_ms": 45000, "duration_ms": 391000},
   "assistant": {"state": "idle", "transcript": ""},
   "weather": {"temp_f": 72, "condition": "Clear"},

@@ -7,15 +7,15 @@ unattended "sentry" mode that watches the car with a camera when it's parked
 — using YOLO for person detection, face recognition to tell the owner from a
 stranger, and Claude's vision model to assess and react to a threat.
 
-This is `VIVIANMK18`, the current build. Prior iterations (`MK1`–`MK17`) are
-not published here — this repo tracks the current, working system rather
-than every prototype along the way.
+This is `VIVIANMK20`, the current build. Mk18 is in this repo's history; earlier
+iterations are not published here — it tracks the current, working system
+rather than every prototype along the way.
 
 ## What it does
 
 - **Wake word → conversation.** A locally-trained [openWakeWord](https://github.com/dscripka/openWakeWord)
   model listens continuously; on trigger it records, transcribes with
-  `whisper.cpp`, and sends the request to Claude (`claude-haiku-4-5`), which
+  `whisper.cpp`, and sends the request to Claude (`claude-sonnet-5-6`), which
   can answer directly or call tools (music control, GPS/weather lookups,
   system diagnostics, arming sentry mode).
 - **Local text-to-speech.** Two [Piper](https://github.com/rhasspy/piper)
@@ -27,15 +27,24 @@ than every prototype along the way.
   InsightFace identifies known vs. unknown faces, and an unknown/lingering
   presence triggers a Claude vision call that assesses threat level and
   generates a specific spoken deterrent — grounded in what the camera
-  actually shows, not a generic canned line.
-- **Hardware I/O.** A composite CRT display shows assistant/sentry state, a
-  small touchscreen shows Spotify playback and queue, a rotary switch selects
-  what the CRT is showing, and a companion Google Glass app (`VivianGlass/`)
-  mirrors state over a local WebSocket. Wake control started out as a
+  actually shows, not a generic canned line. Alerts go to Discord and email
+  through an on-disk queue, so losing signal or power delays them instead of
+  dropping them. It also watches GPS for the car being moved and the engine
+  monitor for the engine being started.
+- **Engine monitoring.** `vitals_controller.py` reads VITALS, a custom
+  Bluetooth LE engine sensor hub, and shows its readings on the CRT. Critical
+  faults take over whichever page is showing.
+- **Hardware I/O.** A composite CRT shows speed, trip, map, weather, engine and
+  assistant/sentry pages, a small touchscreen shows Spotify playback and
+  queue, and a rotary switch selects what the CRT is showing. A companion
+  Google Glass app (`VivianGlass/`) is included but no longer in use. Wake control started out as a
   physical button; it's since been removed in favor of voice-only wake word
   detection (see `docs/WAKEWORD_TRAINING.md`).
-- **Built for an unreliable environment.** The Pi loses power every time the
-  car is turned off — every boot is a cold boot, often with no network yet.
+- **Training data.** Optionally keeps short clips on the Pi (wake words, near
+  misses, commands, road noise) for retraining the wake word on real driving
+  audio. Off by default, and never uploaded.
+- **Built for an unreliable environment.** In a car, power can disappear at any
+  moment, and a boot often comes up with no network yet.
   A lot of the engineering here is about surviving that: watchdogs for a
   wedged USB mic, a hard deadline around the wake-word callback so a stuck
   API call can't leave the assistant permanently deaf, atomic writes for
@@ -58,8 +67,9 @@ vintage portable RV television. The TV's original control board only
 accepted an RF-modulated signal (its built-in tuner), so it was reverse
 engineered to intercept the signal after RF demodulation and feed it
 composite video directly from the Pi 5's TP7 test pad instead — no RF
-modulator needed. Rendered at 320×240 NTSC via a pygame framebuffer
-(`VIVIANMK18/crt_display.py`).
+modulator needed. The Pi outputs 720×240, so each pixel is about twice as tall
+as it is wide; pages are laid out on a square grid and scaled to fit
+(`VIVIANMK20/crt_canvas.py`, `crt_display.py`).
 
 ![Bench-testing the composite video path during the CRT integration](Photos/CRT%20Reverse%20Engineering.jpeg)
 
@@ -85,23 +95,26 @@ same voltage dips that used to reboot everything.
 ## Structure
 
 ```
-VIVIANMK18/            Main application (Python)
+VIVIANMK20/            Main application (Python)
   main.py                orchestrator / wake-word loop
   assistant.py            Claude tool-use loop
   wake_word.py             wake-word engine (openWakeWord, pluggable)
   tts.py                   local Piper/Kokoro TTS
+  crt_display.py           CRT pages
+  vitals_controller.py     Bluetooth engine sensor hub
+  voice_log.py             optional training clips
   Sentry/                  camera-based sentry system
   docs/                    setup notes (wake-word training, etc.)
   tools/                   wake-word sample recording + threshold tuning
   preflight.py             pre-deploy hardware/config sanity check
-VivianGlass/            Companion Google Glass app (Java)
+VivianGlass/            Google Glass app (Java, retired)
 1.9inch_Touch_LCD_Pi/    Vendor driver for the touchscreen (see below)
 ```
 
 ## Third-party code
 
 `1.9inch_Touch_LCD_Pi/` is Waveshare's vendor sample driver for their 1.9"
-touch LCD, included here (with local modifications in `VIVIANMK18/spotify_display.py`
+touch LCD, included here (with local modifications in `VIVIANMK20/spotify_display.py`
 and `crt_display.py`) because it's otherwise only distributed via their wiki.
 All credit for that driver belongs to Waveshare.
 

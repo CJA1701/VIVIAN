@@ -5,9 +5,9 @@ After=sound.target
 [Service]
 Type=simple
 User=cjatkinson
-WorkingDirectory=/home/cjatkinson/VIVIANMK18
-ExecStartPre=/bin/bash /home/cjatkinson/VIVIANMK18/init_audio.sh
-ExecStart=/usr/bin/python3 /home/cjatkinson/VIVIANMK18/main.py
+WorkingDirectory=/home/cjatkinson/VIVIANMK20
+ExecStartPre=/bin/bash /home/cjatkinson/VIVIANMK20/init_audio.sh
+ExecStart=/usr/bin/python3 /home/cjatkinson/VIVIANMK20/main.py
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

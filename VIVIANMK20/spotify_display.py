@@ -25,13 +25,13 @@ SPOTIFY_GREEN = (29, 185, 84)
 BG = (17, 17, 17)
 SURFACE_CLR = (26, 26, 26)
 WHITE = (255, 255, 255)
-GRAY = (170, 170, 170)
+GRAY = (215, 215, 215)
 DIM = (85, 85, 85)
 DIVIDER = (30, 30, 30)
 BAR_BG = (42, 42, 42)
 DOT_INACTIVE = (51, 51, 51)
 QUEUE_DOT_OFF = (42, 42, 42)
-SUB_TEXT = (102, 102, 102)
+SUB_TEXT = (200, 200, 200)
 SCROLL_THUMB = (68, 68, 68)
 
 THUMB_COLORS = [
@@ -45,6 +45,13 @@ SCREEN_QUEUE = 1
 SCREEN_PLAYLISTS = 2
 SCREEN_RECENT = 3
 NUM_SCREENS = 4
+
+# ── Layout shared by drawing and touch ───────────────────────────────────────
+BAR_X, BAR_W = 8, 304
+BUTTONS = ((8, 84), (100, 120), (228, 84))  # previous, play/pause, next: (x, width)
+BUTTON_Y, BUTTON_H = 58, 80
+QUEUE_HDR, QUEUE_ROW = 40, 59
+SHUFFLE_X = 196
 
 # ── CST816 gestures ─────────────────────────────────────────────────────────
 GESTURE_NONE = 0x00
@@ -82,16 +89,15 @@ class SpotifyDisplay:
 
         # Cached Spotify data
         self._playback = None
+        self._status = 'ok'
         self._queue_tracks: List[dict] = []
         self._playlists: List[dict] = []
-        self._playlists_ts = 0.0
         self._recent_albums: List[dict] = []
-        self._recent_ts = 0.0
-
-        # Album art
-        self._art_surface: Optional[pygame.Surface] = None
-        self._art_url: Optional[str] = None
-        self._art_lock = threading.Lock()
+        # Library polling: earliest next fetch per screen (monotonic)
+        self._next_fetch = {SCREEN_QUEUE: 0.0, SCREEN_PLAYLISTS: 0.0, SCREEN_RECENT: 0.0}
+        self._loaded: set = set()
+        self._queue_for: Optional[str] = None
+        self._poll_wake = threading.Event()
 
         # Thumbnail caches (url → pygame.Surface)
         self._thumb_cache: dict = {}
@@ -133,38 +139,41 @@ class SpotifyDisplay:
         if not pygame.font.get_init():
             pygame.font.init()
 
-        self._f_title = pygame.font.Font(FONT_BOLD_PATH, 12)
-        self._f_artist = pygame.font.Font(FONT_PATH, 9)
-        self._f_time = pygame.font.Font(FONT_PATH, 7)
-        self._f_hdr = pygame.font.Font(FONT_BOLD_PATH, 10)
-        self._f_hdr_dim = pygame.font.Font(FONT_BOLD_PATH, 9)
-        self._f_track = pygame.font.Font(FONT_PATH, 10)
-        self._f_track_bold = pygame.font.Font(FONT_BOLD_PATH, 10)
-        self._f_sub = pygame.font.Font(FONT_PATH, 8)
-        self._f_name = pygame.font.Font(FONT_BOLD_PATH, 9)
-        self._f_count = pygame.font.Font(FONT_PATH, 7)
+        self._load_fonts()
 
         self._init_st7789()
         self._init_backlight()
         self._init_touch()
         logger.info("Spotify display initialized")
 
-    def _poll_loop(self):
-        """Background thread: refresh Spotify state without blocking the UI.
+    def _load_fonts(self):
+        def font(size, bold=True):
+            return pygame.font.Font(FONT_BOLD_PATH if bold else FONT_PATH, size)
 
-        The Spotify API calls (playback/queue/playlists) can take 1-3s over
-        cellular; running them on the render thread froze the display and
-        dropped touches. This runs them off-thread on a 2s cadence.
+        self._f_now = [font(26), font(22), font(19)]  # largest that fits is used
+        self._f_now_artist = font(19)
+        self._f_title = font(20)
+        self._f_track = font(16)
+        self._f_hdr = font(17)
+
+    def _poll_loop(self):
+        """Background thread: fetch queue/playlists without blocking the UI.
+
+        These calls can take 1-3s over cellular; on the render thread they
+        froze the display and dropped touches. Playback itself comes from the
+        controller's shared snapshot, not from here.
         """
         while not self._stop_event.is_set():
             try:
                 self._poll_spotify()
             except Exception as e:
                 logger.debug(f"Spotify poll error: {e}")
-            self._stop_event.wait(2.0)
+            self._poll_wake.wait(1.0)
+            self._poll_wake.clear()
 
     def run_daemon(self):
-        frame_interval = 1.0 / 15
+        frame_interval = 1.0 / 15  # touch polling rate; the panel is redrawn less often
+        drawn, drawn_at = None, 0.0
 
         # Spotify polling runs on its own thread so a slow API call never
         # freezes rendering or eats touch input.
@@ -176,23 +185,29 @@ class SpotifyDisplay:
             try:
                 t0 = time.monotonic()
 
+                self._playback, self._status = self.spotify.snapshot()
                 self._poll_touch()
 
-                surface = pygame.Surface((WIDTH, HEIGHT))
-                surface.fill(BG)
+                # Repainting is a full 108KB SPI transfer, so skip it when
+                # nothing changed (with a slow refresh in case the panel glitches)
+                looks = self._appearance()
+                if looks != drawn or t0 - drawn_at > 10:
+                    surface = pygame.Surface((WIDTH, HEIGHT))
+                    surface.fill(BG)
 
-                if self.current_screen == SCREEN_NOW_PLAYING:
-                    self._draw_now_playing(surface)
-                elif self.current_screen == SCREEN_QUEUE:
-                    self._draw_queue(surface)
-                elif self.current_screen == SCREEN_PLAYLISTS:
-                    self._draw_playlists(surface)
-                elif self.current_screen == SCREEN_RECENT:
-                    self._draw_recent(surface)
+                    if self.current_screen == SCREEN_NOW_PLAYING:
+                        self._draw_now_playing(surface)
+                    elif self.current_screen == SCREEN_QUEUE:
+                        self._draw_queue(surface)
+                    elif self.current_screen == SCREEN_PLAYLISTS:
+                        self._draw_playlists(surface)
+                    elif self.current_screen == SCREEN_RECENT:
+                        self._draw_recent(surface)
 
-                self._draw_nav_dots(surface, self.current_screen)
-                self._draw_ripple(surface)
-                self._flush_frame(surface)
+                    self._draw_nav_dots(surface, self.current_screen)
+                    self._draw_ripple(surface)
+                    self._flush_frame(surface)
+                    drawn, drawn_at = looks, t0
 
                 dt = time.monotonic() - t0
                 if dt < frame_interval:
@@ -200,6 +215,24 @@ class SpotifyDisplay:
             except Exception as e:
                 logger.error(f"Spotify display frame error: {e}", exc_info=True)
                 self._stop_event.wait(0.5)
+
+    def _appearance(self):
+        """Everything the picture depends on; equal values mean an identical frame."""
+        pb = self._playback or {}
+        ripple = time.monotonic() - self._ripple_time
+        return (
+            self.current_screen, self._status, pb.get('track_uri'), pb.get('track_name'),
+            pb.get('is_playing'), pb.get('shuffle'), self._progress_px(),
+            self.queue_scroll, self.playlist_scroll, self.recent_scroll,
+            id(self._queue_tracks), id(self._playlists), id(self._recent_albums),
+            len(self._thumb_cache), ripple if ripple <= 0.4 else None,
+        )
+
+    def _progress_px(self) -> int:
+        pb = self._playback
+        if not pb or not pb['duration_ms']:
+            return 0
+        return int(BAR_W * min(1.0, pb['progress_ms'] / pb['duration_ms']))
 
     def stop(self):
         self._stop_event.set()
@@ -418,8 +451,10 @@ class SpotifyDisplay:
         # portrait up=left, down=right, left=down, right=up
         if gesture == GESTURE_SWIPE_UP:
             self.current_screen = (self.current_screen - 1) % NUM_SCREENS
+            self._poll_wake.set()
         elif gesture == GESTURE_SWIPE_DOWN:
             self.current_screen = (self.current_screen + 1) % NUM_SCREENS
+            self._poll_wake.set()
         elif gesture == GESTURE_SWIPE_LEFT:
             self._scroll(1)
         elif gesture == GESTURE_SWIPE_RIGHT:
@@ -453,39 +488,27 @@ class SpotifyDisplay:
                            self._on_recent_tap)
 
     def _tap_now_playing(self, x, y):
-        # Shuffle button (bottom-right area)
-        if x > 255 and y > 120:
-            threading.Thread(target=self.spotify.toggle_shuffle, daemon=True).start()
+        if not BUTTON_Y - 6 <= y <= BUTTON_Y + BUTTON_H + 6:
             return
-        if x < 118 or y < 34 or y > 114:
-            return
-        btn_w = 62
-        gap = 4
-        rx = 118
-        rel = x - rx
-        idx = int(rel / (btn_w + gap))
-        if idx > 2:
-            idx = 2
-
-        if idx == 0:
-            threading.Thread(target=self.spotify.previous, daemon=True).start()
-        elif idx == 1:
-            if self._playback and self._playback.get('is_playing'):
-                threading.Thread(target=self.spotify.pause, daemon=True).start()
-            else:
-                threading.Thread(target=self.spotify.resume, daemon=True).start()
-        elif idx == 2:
-            threading.Thread(target=self.spotify.skip, daemon=True).start()
+        if x < 96:
+            action = self.spotify.previous
+        elif x >= 224:
+            action = self.spotify.skip
+        elif self._playback and self._playback.get('is_playing'):
+            action = self.spotify.pause
+        else:
+            action = self.spotify.resume
+        threading.Thread(target=action, daemon=True).start()
 
     def _tap_queue(self, x, y):
-        # >= 158, not > 158: only two rows are drawn (y 26-157), and y == 158
-        # computes row 2 — an undrawn entry, so an exact-158 tap played a track
-        # the user could not see.
-        if y < 26 or y >= 158:
+        if y < QUEUE_HDR:
+            if x >= SHUFFLE_X:
+                threading.Thread(target=self.spotify.toggle_shuffle, daemon=True).start()
             return
-        row = (y - 26) // 66
+        # Only two rows are drawn; a tap below them must not play a hidden track
+        row = (y - QUEUE_HDR) // QUEUE_ROW
         idx = self.queue_scroll + row
-        if idx >= len(self._queue_tracks):
+        if row >= 2 or idx >= len(self._queue_tracks):
             return
         track = self._queue_tracks[idx]
         threading.Thread(target=self._play_queue_track, args=(track,),
@@ -537,92 +560,72 @@ class SpotifyDisplay:
 
     # ── Spotify polling ──────────────────────────────────────────────────────
 
-    def _poll_spotify(self):
+    def _due(self, screen) -> bool:
+        """Fetch a list once up front, then only while its screen is showing."""
+        return (time.monotonic() >= self._next_fetch[screen]
+                and (screen not in self._loaded or self.current_screen == screen))
+
+    def _fetch_list(self, screen, refresh_s, fetch):
         try:
-            sp = self.spotify.get_client()
-
-            # Current playback
-            raw = sp.current_playback()
-            if raw and raw.get('item'):
-                item = raw['item']
-                images = item.get('album', {}).get('images', [])
-                art_url = images[0]['url'] if images else None
-                self._playback = {
-                    'is_playing': raw.get('is_playing', False),
-                    'track_name': item.get('name', 'Unknown'),
-                    'artists': ', '.join(a['name'] for a in item.get('artists', [])),
-                    'album': item.get('album', {}).get('name', ''),
-                    'album_uri': item.get('album', {}).get('uri', ''),
-                    'duration_ms': item.get('duration_ms', 0),
-                    'progress_ms': raw.get('progress_ms', 0),
-                    'shuffle': raw.get('shuffle_state', False),
-                    'art_url': art_url,
-                }
-                if art_url and art_url != self._art_url:
-                    threading.Thread(target=self._fetch_album_art,
-                                     args=(art_url,), daemon=True).start()
-            else:
-                self._playback = None
-
-            # Queue
-            try:
-                q = sp.queue()
-                tracks = []
-                cp = q.get('currently_playing')
-                if cp:
-                    tracks.append(self._parse_queue_track(cp, True))
-                for t in q.get('queue', []):
-                    tracks.append(self._parse_queue_track(t, False))
-                self._queue_tracks = tracks
-            except Exception:
-                pass
-
-            now = time.time()
-
-            # Playlists (refresh every 60s)
-            if now - self._playlists_ts > 60:
-                try:
-                    res = sp.current_user_playlists(limit=50)
-                    self._playlists = res.get('items', [])
-                    self._playlists_ts = now
-                    self._prefetch_thumbnails(
-                        [img[0]['url'] for p in self._playlists
-                         if (img := p.get('images')) and img])
-                except Exception:
-                    pass
-
-            # Recently played albums (refresh every 60s, skip if scope missing)
-            if now - self._recent_ts > 60 and not self._recent_scope_missing:
-                try:
-                    res = sp.current_user_recently_played(limit=50)
-                    seen = set()
-                    albums = []
-                    for entry in res.get('items', []):
-                        trk = entry.get('track', {})
-                        alb = trk.get('album', {})
-                        uri = alb.get('uri', '')
-                        if uri and uri not in seen:
-                            seen.add(uri)
-                            imgs = alb.get('images', [])
-                            albums.append({
-                                'name': alb.get('name', ''),
-                                'artist': ', '.join(
-                                    a['name'] for a in alb.get('artists',
-                                                               trk.get('artists', []))),
-                                'uri': uri,
-                                'image_url': imgs[-1]['url'] if imgs else None,
-                            })
-                    self._recent_albums = albums
-                    self._recent_ts = now
-                    self._prefetch_thumbnails(
-                        [a['image_url'] for a in albums if a['image_url']])
-                except Exception as e:
-                    if '403' in str(e):
-                        self._recent_scope_missing = True
-                        logger.warning("Recently played scope missing — disabling")
-
+            fetch()
+            self._loaded.add(screen)
+            self._next_fetch[screen] = time.monotonic() + refresh_s
         except Exception as e:
-            logger.error(f"Spotify poll error: {e}")
+            self._next_fetch[screen] = time.monotonic() + 10
+            if screen == SCREEN_RECENT and '403' in str(e):
+                self._recent_scope_missing = True
+                logger.warning("Recently played scope missing — disabling")
+
+    def _poll_spotify(self):
+        pb, status = self.spotify.snapshot()
+        if status != 'ok':
+            return
+
+        track = pb.get('track_uri') if pb else None
+        if track != self._queue_for:
+            self._queue_for = track
+            self._loaded.discard(SCREEN_QUEUE)
+            self._next_fetch[SCREEN_QUEUE] = 0.0
+
+        sp = self.spotify.get_client()
+        if self._due(SCREEN_QUEUE):
+            self._fetch_list(SCREEN_QUEUE, 5, lambda: self._fetch_queue(sp))
+        if self._due(SCREEN_PLAYLISTS):
+            self._fetch_list(SCREEN_PLAYLISTS, 60, lambda: self._fetch_playlists(sp))
+        if self._due(SCREEN_RECENT) and not self._recent_scope_missing:
+            self._fetch_list(SCREEN_RECENT, 60, lambda: self._fetch_recent(sp))
+
+    def _fetch_queue(self, sp):
+        q = sp.queue()
+        tracks = [self._parse_queue_track(t, False) for t in q.get('queue', [])]
+        if q.get('currently_playing'):
+            tracks.insert(0, self._parse_queue_track(q['currently_playing'], True))
+        self._queue_tracks = tracks
+
+    def _fetch_playlists(self, sp):
+        self._playlists = sp.current_user_playlists(limit=50).get('items', [])
+        self._prefetch_thumbnails(
+            [img[0]['url'] for p in self._playlists if (img := p.get('images')) and img])
+
+    def _fetch_recent(self, sp):
+        seen = set()
+        albums = []
+        for entry in sp.current_user_recently_played(limit=50).get('items', []):
+            trk = entry.get('track', {})
+            alb = trk.get('album', {})
+            uri = alb.get('uri', '')
+            if uri and uri not in seen:
+                seen.add(uri)
+                imgs = alb.get('images', [])
+                albums.append({
+                    'name': alb.get('name', ''),
+                    'artist': ', '.join(
+                        a['name'] for a in alb.get('artists', trk.get('artists', []))),
+                    'uri': uri,
+                    'image_url': imgs[-1]['url'] if imgs else None,
+                })
+        self._recent_albums = albums
+        self._prefetch_thumbnails([a['image_url'] for a in albums if a['image_url']])
 
     @staticmethod
     def _parse_queue_track(t, is_current):
@@ -636,21 +639,6 @@ class SpotifyDisplay:
         }
 
     # ── Image fetching ───────────────────────────────────────────────────────
-
-    def _fetch_album_art(self, url):
-        try:
-            import requests
-            from PIL import Image
-            resp = requests.get(url, timeout=2)
-            resp.raise_for_status()
-            img = Image.open(BytesIO(resp.content)).convert('RGB')
-            img = img.resize((110, HEIGHT), Image.LANCZOS)
-            surf = pygame.image.fromstring(img.tobytes(), (110, HEIGHT), 'RGB')
-            with self._art_lock:
-                self._art_surface = surf
-                self._art_url = url
-        except Exception as e:
-            logger.debug(f"Album art fetch failed: {e}")
 
     def _prefetch_thumbnails(self, urls):
         for url in urls:
@@ -724,129 +712,62 @@ class SpotifyDisplay:
 
     def _draw_now_playing(self, surface):
         pb = self._playback
-
-        # Left panel — album art
-        with self._art_lock:
-            art = self._art_surface if pb else None
-        if art:
-            surface.blit(art, (0, 0))
-        else:
-            self._draw_vinyl_placeholder(surface)
-
-        # Right panel
-        rx, rw = 118, 194
-
         if pb:
-            title = pb['track_name']
-            sub = f"{pb['artists']} · {pb['album']}"
-            active = True
+            title, sub = pb['track_name'], pb['artists']
         else:
-            title, sub, active = "No playback", "Open Spotify on your phone", False
+            title, sub = {
+                'auth': ("Spotify login expired", "Run spotify_reauth.py"),
+                'offline': ("Spotify offline", "Waiting for internet"),
+            }.get(self._status, ("Nothing playing", "Start Spotify on your phone"))
 
-        # Title
-        ts = self._f_title.render(self._trunc(self._f_title, title, rw),
-                                  True, WHITE if active else DIM)
-        surface.blit(ts, (rx, 4))
+        font = next((f for f in self._f_now if f.size(title)[0] <= BAR_W), self._f_now[-1])
+        text = font.render(self._trunc(font, title, BAR_W), True, WHITE if pb else GRAY)
+        surface.blit(text, (BAR_X, 16 - text.get_height() // 2))
+        text = self._f_now_artist.render(self._trunc(self._f_now_artist, sub, BAR_W), True, GRAY)
+        surface.blit(text, (BAR_X, 32))
 
-        # Artist · Album
-        asf = self._f_artist.render(self._trunc(self._f_artist, sub, rw),
-                                    True, GRAY if active else DIM)
-        surface.blit(asf, (rx, 20))
-
-        # Transport buttons (3 equal, gap 4, 80px tall)
-        btn_gap = 4
-        btn_w = (rw - 2 * btn_gap) // 3
-        btn_y, btn_h = 34, 80
-        is_playing = pb and pb.get('is_playing')
-
-        for i in range(3):
-            bx = rx + i * (btn_w + btn_gap)
-            if i == 1 and active:
-                bg = SPOTIFY_GREEN
+        for i, (x, w) in enumerate(BUTTONS):
+            main = i == 1
+            pygame.draw.rect(surface, SPOTIFY_GREEN if main and pb else BAR_BG,
+                             (x, BUTTON_Y, w, BUTTON_H), border_radius=12)
+            cx, cy = x + w // 2, BUTTON_Y + BUTTON_H // 2
+            color = (0, 0, 0) if main and pb else WHITE if pb else GRAY
+            if main and pb and pb['is_playing']:
+                pygame.draw.rect(surface, color, (cx - 14, cy - 20, 10, 40))
+                pygame.draw.rect(surface, color, (cx + 4, cy - 20, 10, 40))
+            elif main:
+                pygame.draw.polygon(surface, color, [(cx - 13, cy - 21), (cx - 13, cy + 21), (cx + 20, cy)])
             else:
-                bg = SURFACE_CLR
-            pygame.draw.rect(surface, bg, (bx, btn_y, btn_w, btn_h),
-                             border_radius=8)
-            cx = bx + btn_w // 2
-            cy = btn_y + btn_h // 2
+                d = -1 if i == 0 else 1
+                pygame.draw.polygon(surface, color, [
+                    (cx - 12 * d, cy - 16), (cx - 12 * d, cy + 16), (cx + 10 * d, cy)])
+                pygame.draw.rect(surface, color, (cx + 11 if d > 0 else cx - 16, cy - 16, 5, 32))
 
-            if i == 0:
-                ic = (191, 191, 191) if active else DIM
-                pygame.draw.rect(surface, ic, (cx - 10, cy - 8, 3, 16))
-                pygame.draw.polygon(surface, ic,
-                                    [(cx + 8, cy - 8), (cx + 8, cy + 8),
-                                     (cx - 5, cy)])
-            elif i == 1:
-                ic = (0, 0, 0) if active else DIM
-                if is_playing:
-                    pygame.draw.rect(surface, ic, (cx - 7, cy - 8, 5, 16))
-                    pygame.draw.rect(surface, ic, (cx + 2, cy - 8, 5, 16))
-                else:
-                    pygame.draw.polygon(surface, ic,
-                                        [(cx - 5, cy - 8), (cx - 5, cy + 8),
-                                         (cx + 8, cy)])
-            else:
-                ic = (191, 191, 191) if active else DIM
-                pygame.draw.polygon(surface, ic,
-                                    [(cx - 8, cy - 8), (cx - 8, cy + 8),
-                                     (cx + 5, cy)])
-                pygame.draw.rect(surface, ic, (cx + 7, cy - 8, 3, 16))
-
-        # Progress bar (no timestamps)
-        py = btn_y + btn_h + 6
-        pygame.draw.rect(surface, BAR_BG, (rx, py, rw, 3), border_radius=2)
-        if pb and pb['duration_ms'] > 0:
-            fw = int(rw * pb['progress_ms'] / pb['duration_ms'])
-            if fw > 0:
-                pygame.draw.rect(surface, SPOTIFY_GREEN, (rx, py, fw, 3),
-                                 border_radius=2)
-
-        # Shuffle button (bottom-right corner)
-        shuf_on = pb and pb.get('shuffle', False)
-        shuf_bg = (29, 60, 40) if shuf_on else SURFACE_CLR
-        shuf_color = SPOTIFY_GREEN if shuf_on else DIM
-        shuf_rect = (rx + rw - 55, py + 6, 55, 36)
-        pygame.draw.rect(surface, shuf_bg, shuf_rect, border_radius=6)
-        sx = shuf_rect[0] + shuf_rect[2] // 2 - 12
-        sy = shuf_rect[1] + shuf_rect[3] // 2 - 6
-        pygame.draw.line(surface, shuf_color, (sx, sy + 12), (sx + 24, sy), 2)
-        pygame.draw.line(surface, shuf_color, (sx, sy), (sx + 24, sy + 12), 2)
-        pygame.draw.polygon(surface, shuf_color,
-                            [(sx + 24, sy), (sx + 19, sy - 3), (sx + 19, sy + 3)])
-        pygame.draw.polygon(surface, shuf_color,
-                            [(sx + 24, sy + 12), (sx + 19, sy + 9), (sx + 19, sy + 15)])
-
-    def _draw_vinyl_placeholder(self, surface):
-        for y in range(HEIGHT):
-            t = y / HEIGHT
-            r = int(26 * (1 - t) + 10 * t)
-            g = int(58 * (1 - t) + 21 * t)
-            b = int(39 * (1 - t) + 16 * t)
-            pygame.draw.line(surface, (r, g, b), (0, y), (109, y))
-        cx, cy = 55, 85
-        pygame.draw.circle(surface, (13, 13, 13), (cx, cy), 27)
-        pygame.draw.circle(surface, SPOTIFY_GREEN, (cx, cy), 27, 7)
-        pygame.draw.circle(surface, (15, 32, 24), (cx, cy), 5)
+        pygame.draw.rect(surface, BAR_BG, (BAR_X, 146, BAR_W, 7), border_radius=3)
+        if self._progress_px() > 0:
+            pygame.draw.rect(surface, SPOTIFY_GREEN, (BAR_X, 146, self._progress_px(), 7), border_radius=3)
 
     # ── Screen 2: Queue ──────────────────────────────────────────────────────
 
     def _draw_queue(self, surface):
-        hdr_h = 26
+        hdr_h = QUEUE_HDR
         pygame.draw.line(surface, (34, 34, 34), (0, hdr_h - 1), (WIDTH, hdr_h - 1))
+        surface.blit(self._f_title.render("Up next", True, WHITE), (10, 9))
 
-        for yo in (6, 12, 18):
-            pygame.draw.rect(surface, (128, 128, 128), (10, yo, 14, 2))
-
-        hs = self._f_hdr.render("Up next", True, WHITE)
-        surface.blit(hs, (30, 6))
+        shuffle = bool(self._playback and self._playback.get('shuffle'))
+        pygame.draw.rect(surface, SPOTIFY_GREEN if shuffle else BAR_BG,
+                         (SHUFFLE_X, 3, WIDTH - SHUFFLE_X - 6, hdr_h - 8), border_radius=8)
+        label = self._f_hdr.render("Shuffle on" if shuffle else "Shuffle off", True,
+                                   (0, 0, 0) if shuffle else GRAY)
+        surface.blit(label, (SHUFFLE_X + (WIDTH - SHUFFLE_X - 6 - label.get_width()) // 2, 9))
 
         if not self._queue_tracks:
-            m = self._f_artist.render("No tracks in queue", True, DIM)
+            m = self._f_track.render("No tracks in queue", True, DIM)
             surface.blit(m, ((WIDTH - m.get_width()) // 2, 80))
             return
 
         vis = 2
-        row_h = 66
+        row_h = QUEUE_ROW
         total = len(self._queue_tracks)
 
         for i in range(vis):
@@ -866,18 +787,18 @@ class SpotifyDisplay:
             pygame.draw.circle(surface, dc, (14, ry + row_h // 2), 5)
 
             text_x = 28
-            mw = WIDTH - 68
+            mw = WIDTH - 90
             nc = SPOTIFY_GREEN if cur else WHITE
-            nf = self._f_title if cur else self._f_title
+            nf = self._f_title
             ns = nf.render(self._trunc(nf, t['name'], mw), True, nc)
-            surface.blit(ns, (text_x, ry + 12))
+            surface.blit(ns, (text_x, ry + 5))
 
-            af = self._f_track.render(self._trunc(self._f_track, t['artist'], mw - 50),
+            af = self._f_track.render(self._trunc(self._f_track, t['artist'], mw),
                                       True, SUB_TEXT)
-            surface.blit(af, (text_x, ry + 34))
+            surface.blit(af, (text_x, ry + 32))
 
-            ds = self._f_track.render(self._fmt_time(t['duration_ms']), True, DIM)
-            surface.blit(ds, (300 - ds.get_width(), ry + row_h // 2 -
+            ds = self._f_track.render(self._fmt_time(t['duration_ms']), True, GRAY)
+            surface.blit(ds, (312 - ds.get_width(), ry + row_h // 2 -
                               ds.get_height() // 2))
 
             pygame.draw.line(surface, DIVIDER, (0, ry + row_h - 1),
@@ -894,11 +815,11 @@ class SpotifyDisplay:
         row_h = 66
         vis = 2
         pygame.draw.line(surface, (34, 34, 34), (0, hdr_h - 1), (WIDTH, hdr_h - 1))
-        hs = self._f_hdr_dim.render("YOUR PLAYLISTS", True, DIM)
-        surface.blit(hs, (10, 6))
+        hs = self._f_hdr.render("Your playlists", True, GRAY)
+        surface.blit(hs, (10, 2))
 
         if not self._playlists:
-            m = self._f_artist.render("Could not load playlists", True, DIM)
+            m = self._f_track.render("Could not load playlists", True, DIM)
             surface.blit(m, ((WIDTH - m.get_width()) // 2, 80))
             return
 
@@ -924,7 +845,7 @@ class SpotifyDisplay:
             mw = WIDTH - 68
             ns = self._f_title.render(self._trunc(self._f_title, pl.get('name', ''), mw),
                                       True, WHITE)
-            surface.blit(ns, (text_x, y + 12))
+            surface.blit(ns, (text_x, y + 10))
             cnt = pl.get('tracks', {}).get('total', 0)
             cs = self._f_track.render(f"{cnt} songs", True, SUB_TEXT)
             surface.blit(cs, (text_x, y + 34))
@@ -943,11 +864,11 @@ class SpotifyDisplay:
         row_h = 66
         vis = 2
         pygame.draw.line(surface, (34, 34, 34), (0, hdr_h - 1), (WIDTH, hdr_h - 1))
-        hs = self._f_hdr_dim.render("RECENTLY PLAYED", True, DIM)
-        surface.blit(hs, (10, 6))
+        hs = self._f_hdr.render("Recently played", True, GRAY)
+        surface.blit(hs, (10, 2))
 
         if not self._recent_albums:
-            m = self._f_artist.render("No recent albums", True, DIM)
+            m = self._f_track.render("No recent albums", True, DIM)
             surface.blit(m, ((WIDTH - m.get_width()) // 2, 80))
             return
 
@@ -972,7 +893,7 @@ class SpotifyDisplay:
             mw = WIDTH - 68
             ns = self._f_title.render(self._trunc(self._f_title, album.get('name', ''), mw),
                                       True, WHITE)
-            surface.blit(ns, (text_x, y + 12))
+            surface.blit(ns, (text_x, y + 10))
             ar = self._f_track.render(
                 self._trunc(self._f_track, album.get('artist', ''), mw), True, SUB_TEXT)
             surface.blit(ar, (text_x, y + 34))

@@ -120,6 +120,11 @@ class Config:
             raise KeyError(f"Configuration key not found: {'.'.join(keys)}")
     
     @property
+    def voice_log(self) -> Dict[str, Any]:
+        """Optional: clips kept on the Pi for training. Off when absent."""
+        return self._config.get('voice_log', {}) or {}
+
+    @property
     def porcupine(self) -> Dict[str, Any]:
         """Porcupine wake word configuration"""
         return self._config['porcupine']
@@ -187,6 +192,11 @@ class Config:
     def gps(self) -> Dict[str, Any]:
         """GPS configuration (optional)"""
         return self._config.get('gps', {'enabled': False})
+
+    @property
+    def vitals(self) -> Dict[str, Any]:
+        """VITALS BLE engine telemetry configuration (optional)"""
+        return self._config.get('vitals', {'enabled': False})
 
     @property
     def sentry(self) -> Dict[str, Any]:

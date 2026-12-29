@@ -14,6 +14,8 @@ from collections import deque
 import time
 import logging
 
+import mic_level
+
 logger = logging.getLogger(__name__)
 
 # Every blocking step below runs on the MAIN thread inside the wake callback,
@@ -133,6 +135,7 @@ class AudioRecorder:
 
                     chunk_flat = chunk.flatten()
                     recorded_chunks.append(chunk_flat.copy())
+                    mic_level.publish(chunk_flat, self.device_sample_rate)
 
                     # Log audio levels for debugging
                     max_amp = np.max(np.abs(chunk_flat))
@@ -239,6 +242,21 @@ class AudioTranscriber:
 
         logger.info("Audio transcriber initialized")
 
+    @staticmethod
+    def _audio_context(audio_path: str) -> int:
+        """How much audio whisper should process, in its units of 1/50 second.
+
+        By default it always works through 30 seconds, mostly silence for a
+        short command: 3.3s on the Pi instead of 1.0s. It gets unreliable with
+        very little context, hence the floor of about 10 seconds.
+        """
+        try:
+            rate, samples = wavfile.read(audio_path)
+            return min(1500, max(512, int(len(samples) / rate * 50) + 128))
+        except Exception as e:
+            logger.warning(f"Could not measure recording, using full context: {e}")
+            return 1500
+
     def transcribe(self, audio_path: str) -> str:
         """Transcribe audio file to text.
 
@@ -253,6 +271,7 @@ class AudioTranscriber:
             "-m", self.model_path,
             "-otxt",
             "-l", "en",
+            "-ac", str(self._audio_context(audio_path)),
             audio_path
         ]
         transcript_file = audio_path + ".txt"

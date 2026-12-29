@@ -23,7 +23,10 @@ from typing import Dict, Optional, Set
 
 import websockets
 import requests
-from PIL import Image, ImageDraw
+from PIL import ImageDraw
+
+import map_tiles
+import weather_service
 
 logger = logging.getLogger(__name__)
 
@@ -32,9 +35,6 @@ GPS_SHARED_FILE = "/tmp/vivian_gps.json"
 SPOTIFY_SHARED_FILE = "/tmp/vivian_spotify.json"
 ASSISTANT_SHARED_FILE = "/tmp/vivian_assistant.json"
 SENTRY_FLAG_PATH = "/tmp/vivian_sentry_enabled"
-
-WEATHER_API_URL = "https://api.openweathermap.org/data/2.5/weather"
-WEATHER_CACHE_TTL = 120  # seconds
 
 MAP_WIDTH = 200
 MAP_HEIGHT = 180
@@ -66,13 +66,12 @@ def _read_gps() -> dict:
         return {"speed_mph": None, "track": None, "has_fix": False,
                 "sats_used": 0, "lat": None, "lon": None, "alt": None}
     speed = data.get("speed_mph")
-    track = data.get("track")
     lat = data.get("lat")
     lon = data.get("lon")
     alt = data.get("alt")
     return {
         "speed_mph": round(speed, 1) if speed is not None else None,
-        "track": round(track, 0) if track is not None else None,
+        "track": None,  # not accurate enough to show; the Glass app still expects the key
         "has_fix": data.get("has_fix", False),
         "sats_used": data.get("sats_used", 0),
         "lat": round(lat, 5) if lat is not None else None,
@@ -122,35 +121,6 @@ def _haversine(p1, p2) -> float:
     return 6371000 * 2 * math.asin(math.sqrt(a))
 
 
-def _zoom_for_speed(speed_mph) -> int:
-    """Pick OSM zoom level based on GPS speed (same logic as crt_display.py)."""
-    if speed_mph is None or speed_mph < 5:
-        return 17
-    elif speed_mph < 15:
-        return 16
-    elif speed_mph < 35:
-        return 15
-    elif speed_mph < 55:
-        return 14
-    elif speed_mph < 70:
-        return 13
-    else:
-        return 12
-
-
-def _lat_lon_to_tile(lat, lon, zoom):
-    """Convert lat/lon to slippy map tile coordinates + pixel offset."""
-    n = 2 ** zoom
-    x_float = (lon + 180) / 360 * n
-    lat_rad = math.radians(lat)
-    y_float = (1 - math.log(math.tan(lat_rad) + 1 / math.cos(lat_rad)) / math.pi) / 2 * n
-    tile_x = int(x_float)
-    tile_y = int(y_float)
-    pixel_x = int((x_float - tile_x) * 256)
-    pixel_y = int((y_float - tile_y) * 256)
-    return tile_x, tile_y, pixel_x, pixel_y
-
-
 class GlassServer:
     """WebSocket server that broadcasts VIVIAN state to Google Glass clients."""
 
@@ -160,7 +130,7 @@ class GlassServer:
         self._map_port = glass_config.get('map_port', 9101)
         self._interval = glass_config.get('broadcast_interval', 0.5)
         self._spotify = spotify
-        self._weather_config = weather_config
+        self._weather = weather_service.shared(weather_config)
         self._sentry_controller = sentry_controller
         # Optional shared secret for commands (glass.control_token in
         # config.yaml). When set, the Glass app must include it in each
@@ -169,56 +139,15 @@ class GlassServer:
 
         self._clients: Set = set()
         self._last_state_json: str = ""
-        self._weather_cache = (None, None, 0.0)
         self._speed_limit_cache = {
             'limit': None, 'lat': None, 'lon': None, 'time': 0
         }
         self._map_jpeg: bytes = b''
-        self._map_cache = {
-            'lat': None, 'lon': None, 'zoom': None, 'time': 0
-        }
-        self._tile_session = requests.Session()
+        self._map_drawn = None  # (lat, lon, zoom, complete) of the current JPEG
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = asyncio.Event()
-
-    # ------------------------------------------------------------------
-    # Weather
-    # ------------------------------------------------------------------
-
-    def _fetch_weather(self) -> tuple:
-        """Return cached weather. Triggers background refresh if stale."""
-        temp_f, condition, last_fetch = self._weather_cache
-        if time.time() - last_fetch >= WEATHER_CACHE_TTL:
-            self._weather_cache = (temp_f, condition, time.time())
-            threading.Thread(
-                target=self._fetch_weather_bg, daemon=True
-            ).start()
-        return temp_f, condition
-
-    def _fetch_weather_bg(self):
-        """Background weather fetch (non-blocking)."""
-        try:
-            city = self._weather_config.get('city', 'Detroit')
-            state = self._weather_config.get('state', 'MI')
-            country = self._weather_config.get('country', 'US')
-            r = requests.get(
-                WEATHER_API_URL,
-                params={
-                    "q": f"{city},{state},{country}",
-                    "appid": self._weather_config.get('api_key', ''),
-                    "units": "imperial",
-                },
-                timeout=5,
-            )
-            r.raise_for_status()
-            data = r.json()
-            temp_f = round(data["main"]["temp"])
-            condition = data["weather"][0]["main"]
-            self._weather_cache = (temp_f, condition, time.time())
-        except Exception as e:
-            logger.debug(f"Weather fetch failed: {e}")
 
     # ------------------------------------------------------------------
     # Speed Limit (OSM Overpass)
@@ -297,41 +226,16 @@ class GlassServer:
 
     def _render_map(self, lat, lon, speed_mph) -> bytes:
         """Render OSM map tile centered on position. Returns JPEG bytes."""
-        zoom = _zoom_for_speed(speed_mph)
+        zoom = map_tiles.zoom_for_speed(speed_mph)
+        if self._map_drawn:
+            d_lat, d_lon, d_zoom, complete = self._map_drawn
+            if (complete and d_zoom == zoom
+                    and map_tiles.moved_px((d_lat, d_lon), (lat, lon), zoom) < 4):
+                return self._map_jpeg
 
-        # Check cache -- skip if position hasn't moved significantly
-        cache = self._map_cache
-        if cache['lat'] is not None and cache['zoom'] == zoom:
-            dist = _haversine((lat, lon), (cache['lat'], cache['lon']))
-            max_dist = 50 * (2 ** (17 - zoom))
-            if dist < max_dist and time.time() - cache['time'] < 30:
-                return self._map_jpeg  # still valid
-
-        tile_x, tile_y, px_off, py_off = _lat_lon_to_tile(lat, lon, zoom)
-        tile_size = 256
-        canvas = Image.new('RGB', (tile_size * 3, tile_size * 3), (255, 255, 255))
-        headers = {'User-Agent': 'VIVIAN/1.0'}
-
-        for dy in range(-1, 2):
-            for dx in range(-1, 2):
-                tx, ty = tile_x + dx, tile_y + dy
-                url = f"https://tile.openstreetmap.org/{zoom}/{tx}/{ty}.png"
-                try:
-                    r = self._tile_session.get(url, headers=headers, timeout=5)
-                    r.raise_for_status()
-                    tile_img = Image.open(io.BytesIO(r.content)).convert('RGB')
-                    canvas.paste(tile_img, ((dx + 1) * tile_size, (dy + 1) * tile_size))
-                except Exception:
-                    pass
-
-        # Center pixel on the 3x3 canvas
-        cx = tile_size + px_off
-        cy = tile_size + py_off
-
-        # Crop around position
-        left = cx - MAP_WIDTH // 2
-        top = cy - MAP_HEIGHT // 2
-        cropped = canvas.crop((left, top, left + MAP_WIDTH, top + MAP_HEIGHT))
+        cropped, complete = map_tiles.tiles.render(lat, lon, zoom, MAP_WIDTH, MAP_HEIGHT)
+        if cropped is None:
+            return self._map_jpeg  # nothing available: keep the current map
 
         # Convert to white-on-black for Glass prism
         gray = cropped.convert('L')
@@ -350,13 +254,13 @@ class GlassServer:
         rgb.save(buf, 'JPEG', quality=75)
         jpeg_bytes = buf.getvalue()
 
-        self._map_cache = {'lat': lat, 'lon': lon, 'zoom': zoom, 'time': time.time()}
+        self._map_drawn = (lat, lon, zoom, complete)
         return jpeg_bytes
 
     async def _map_render_loop(self):
         """Periodically render the map tile in a background thread."""
         while not self._stop_event.is_set():
-            gps = _read_gps()
+            gps = _read_gps() if self._clients else {}
             if gps.get('has_fix') and gps.get('lat') and gps.get('lon'):
                 try:
                     loop = asyncio.get_event_loop()
@@ -371,7 +275,7 @@ class GlassServer:
 
             try:
                 await asyncio.wait_for(
-                    self._stop_event.wait(), timeout=MAP_REFRESH_INTERVAL
+                    self._stop_event.wait(), timeout=MAP_REFRESH_INTERVAL if self._clients else 1
                 )
                 break
             except asyncio.TimeoutError:
@@ -409,12 +313,7 @@ class GlassServer:
 
     def _build_state(self) -> dict:
         """Read all /tmp/ state files and build consolidated state dict."""
-        temp_f, condition = self._fetch_weather()
         gps = _read_gps()
-
-        weather = None
-        if temp_f is not None:
-            weather = {"temp_f": temp_f, "condition": condition}
 
         speed_limit = None
         if gps.get('has_fix') and gps.get('lat') and gps.get('lon'):
@@ -425,15 +324,16 @@ class GlassServer:
             "gps": gps,
             "music": _read_spotify(),
             "assistant": _read_assistant(),
-            "weather": weather,
+            "weather": self._weather.summary(),
             "speed_limit": speed_limit,
             "sentry_active": os.path.exists(SENTRY_FLAG_PATH),
         }
 
     def _toggle_sentry(self):
         """Toggle sentry mode on/off via Glass command."""
-        if os.path.exists(SENTRY_FLAG_PATH):
-            # Sentry is active — deactivate it
+        active = (self._sentry_controller.is_active if self._sentry_controller is not None
+                  else os.path.exists(SENTRY_FLAG_PATH))
+        if active:
             if self._sentry_controller is not None:
                 self._sentry_controller.deactivate()
                 logger.info("Glass: sentry deactivate requested")

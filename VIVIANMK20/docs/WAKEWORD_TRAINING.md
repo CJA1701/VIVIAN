@@ -103,8 +103,8 @@ python3 -c "import openwakeword.utils as u; u.download_models()"
 Put the model where the config expects it:
 
 ```bash
-mkdir -p ~/VIVIANMK18/models
-scp hey_vivian.onnx pi5.local:~/VIVIANMK18/models/
+mkdir -p ~/VIVIANMK20/models
+scp hey_vivian.onnx pi5.local:~/VIVIANMK20/models/
 ```
 
 ## 3. Switch VIVIAN over
@@ -121,7 +121,7 @@ wake_word:
 Then `sudo systemctl restart vivian` and check:
 
 ```bash
-cd ~/VIVIANMK18 && python3 preflight.py     # must be 0 FAIL
+cd ~/VIVIANMK20 && python3 preflight.py     # must be 0 FAIL
 journalctl -u vivian -b | grep "Wake engine"
 # expect: Wake engine 'openwakeword' ready (target SR: 16000Hz, frame length: 1280)
 ```
@@ -179,6 +179,51 @@ Rules of thumb:
   sentry all keep working, and nothing spams the log.
 - If the model file or the package is missing, VIVIAN logs one actionable error
   and carries on with the button — she never crash-loops over it.
+
+---
+
+## Troubleshooting: "works stopped/idling, silent at speed"
+
+Every bench test in this doc — including scoring a real recording of the
+owner's own voice at 0.9+ — was done with the car off or idling. That is a
+fundamentally different acoustic environment from highway speed with the top
+down: wind buffeting in an open cabin is loud, broadband, and swamps the mic
+in a way nothing else here exercises. Two independent mitigations, both
+worth having:
+
+**`wake_word.highpass_hz` (default 150Hz).** Wind rumble sits at low
+frequencies where speech carries almost no information, so a high-pass filter
+ahead of the wake engine cuts the noise without touching real signal —
+measured on VIVIAN's filter: ~23dB attenuation at 20-60Hz, tapering to ~5dB
+near the cutoff, under 0.3dB lost anywhere in the 300Hz-2kHz speech band. This
+is *not* a substitute for real driving data — it narrows the gap, it doesn't
+prove the gap is closed.
+
+**A foam windscreen on the mic capsule.** With the top down the mic sits in
+open airflow — about the harshest environment a consumer mic capsule sees.
+This is the standard fix in film/field audio for exactly this problem and is
+likely at least as effective as anything done in software; a few dollars, try
+it before assuming the filter alone is enough.
+
+**Get real telemetry before tuning further.** A failed wake attempt at speed
+logs nothing by default — nothing to score, nothing to diagnose. Before the
+next test drive:
+```yaml
+wake_word:
+  debug_scores: true
+```
+Then drive and try the wake word as usual. Two outcomes tell you very
+different things:
+- Peak scores land just under `threshold` (e.g. 0.75-0.83 against 0.85) →
+  the model can basically hear you, tune the threshold/VAD down a little.
+- Peak scores are nowhere close (e.g. under 0.3) → the model genuinely
+  doesn't generalize to this noise floor. The fix is retraining with real
+  noisy-driving audio as augmentation, not a threshold nudge. Record it with
+  `tools/record_wake_samples.py` during a similar drive, then feed those
+  clips into `tools/eval_wakeword.py` to see real numbers before deciding.
+
+Turn `debug_scores` back off once you have what you need — it logs every 2s
+continuously, and that's noise you don't want in the journal long-term.
 
 ---
 

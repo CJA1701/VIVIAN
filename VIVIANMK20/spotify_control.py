@@ -5,7 +5,7 @@ import threading
 import time
 import json
 import os
-from typing import Optional, Dict
+from typing import Dict, Optional, Tuple
 import logging
 
 logger = logging.getLogger(__name__)
@@ -45,6 +45,14 @@ def _client_tuning_kwargs() -> Dict:
     return _CLIENT_TUNING_SUPPORTED
 
 
+# Playback is polled once here for every display; progress is interpolated
+# between polls, so this doesn't need to match the display refresh.
+POLL_S = 3.0
+POLL_FAST_S = 0.5       # for a moment after a control command
+POLL_FAST_WINDOW_S = 2.0
+KEEP_LAST_S = 15.0      # ride out short dropouts before reporting "offline"
+
+
 class SpotifyController:
     """Manage Spotify playback and state"""
     
@@ -67,6 +75,16 @@ class SpotifyController:
         # "access_token is None" meant a failed refresh still waited the full
         # 30 minutes, i.e. up to half an hour of dead music control.
         self._last_refresh_ok = False
+        # Spotify rejected the refresh token itself: only spotify_reauth.py fixes it
+        self._login_expired = False
+
+        self._playback_lock = threading.Lock()
+        self._playback_info: Optional[Dict] = None
+        self._playback_status = 'offline'  # ok | auth | offline
+        self._playback_at = 0.0
+        self._poll_wake = threading.Event()
+        self._fast_until = 0.0
+        self._resume_after_pause = False  # soft_pause() stopped music that was playing
 
         # Initial token refresh — must NOT kill VIVIAN when the car starts
         # in a dead zone; the refresh thread retries until it succeeds.
@@ -81,8 +99,8 @@ class SpotifyController:
         # Start background token refresh
         self._start_token_refresh_thread()
 
-        # Start background playback status writer for CRT display
-        self._start_playback_writer_thread()
+        # Start the shared playback poller and the status writer for the displays
+        self._start_playback_threads()
 
         logger.info("Spotify controller initialized")
     
@@ -104,12 +122,15 @@ class SpotifyController:
                 logger.error(f"Spotify token refresh failed: {response.status_code}")
                 logger.error(f"Response: {response.text}")
                 logger.error(f"Check your Spotify credentials in config.yaml")
-            
+                self._login_expired = 'invalid_grant' in response.text
+
             response.raise_for_status()
             self.access_token = response.json()["access_token"]
             # Invalidate cached clients so the next call uses the new token
             self._token_gen += 1
             self._last_refresh_ok = True
+            self._login_expired = False
+            self._poll_wake.set()
             logger.info("Spotify token refreshed")
             return self.access_token
         except requests.RequestException as e:
@@ -121,21 +142,74 @@ class SpotifyController:
             logger.error("3. Refresh token needs quotes in config.yaml")
             raise
     
+    def snapshot(self) -> Tuple[Optional[Dict], str]:
+        """Latest playback info (progress interpolated to now) and status.
+
+        No network. Status is 'ok', 'auth' (login expired) or 'offline'.
+        """
+        with self._playback_lock:
+            info, status, at = self._playback_info, self._playback_status, self._playback_at
+        if info is None:
+            return None, status
+        info = dict(info)
+        if info['is_playing']:
+            elapsed_ms = int((time.monotonic() - at) * 1000)
+            info['progress_ms'] = min(info['progress_ms'] + elapsed_ms, info['duration_ms'])
+        return info, status
+
+    def refresh_playback_soon(self):
+        """Poll quickly for a moment so displays reflect a command right away."""
+        self._fast_until = time.monotonic() + POLL_FAST_WINDOW_S
+        self._poll_wake.set()
+
+    def _poll_playback(self) -> float:
+        """Fetch playback once. Returns the delay before the next poll."""
+        info, status, delay = None, 'ok', POLL_S
+        if self.access_token is None:
+            status = 'auth' if self._login_expired else 'offline'
+        else:
+            try:
+                info = self._format_playback(self._current_playback())
+            except Exception as e:
+                status = 'offline'
+                http_status = getattr(e, 'http_status', None)
+                if http_status == 401 and self._login_expired:
+                    status = 'auth'
+                    self.access_token = None  # stop retrying a dead login every poll
+                elif http_status == 429:
+                    headers = getattr(e, 'headers', None) or {}
+                    delay = max(POLL_S, float(headers.get('Retry-After', 30)))
+
+        now = time.monotonic()
+        with self._playback_lock:
+            if status == 'offline' and self._playback_status == 'ok' \
+                    and now - self._playback_at < KEEP_LAST_S:
+                return delay
+            changed = status != self._playback_status
+            self._playback_info, self._playback_status, self._playback_at = info, status, now
+        if changed:
+            logger.log(logging.INFO if status == 'ok' else logging.WARNING,
+                       f"Spotify playback status: {status}")
+
+        if status == 'ok' and now < self._fast_until:
+            return POLL_FAST_S
+        if info and info['is_playing']:
+            return max(1.0, min(delay, info['remaining_ms'] / 1000 + 0.3))
+        return delay
+
     def _write_playback_shared_file(self):
-        """Write current playback info to shared file for CRT display."""
+        """Publish the current snapshot for the CRT, Glass and dashboard."""
         try:
-            info = self.get_current_playback()
+            info, status = self.snapshot()
+            data = {'is_playing': False, 'status': status, 'timestamp': time.time()}
             if info:
-                data = {
-                    'is_playing': info['is_playing'],
-                    'track': info['track_name'],
-                    'artist': info['artists'],
-                    'progress_ms': info['progress_ms'],
-                    'duration_ms': info['duration_ms'],
-                    'timestamp': time.time(),
-                }
-            else:
-                data = {'is_playing': False, 'timestamp': time.time()}
+                data.update(
+                    is_playing=info['is_playing'],
+                    track=info['track_name'],
+                    artist=info['artists'],
+                    progress_ms=info['progress_ms'],
+                    duration_ms=info['duration_ms'],
+                )
             tmp = SPOTIFY_SHARED_FILE + ".tmp"
             with open(tmp, 'w') as f:
                 json.dump(data, f)
@@ -143,19 +217,26 @@ class SpotifyController:
         except Exception as e:
             logger.debug(f"Playback shared file write failed: {e}")
 
-    def _start_playback_writer_thread(self, interval_seconds: int = 1):
-        """Background thread that writes playback state to shared file."""
+    def _start_playback_threads(self):
+        """One thread polls Spotify; another publishes the snapshot every second."""
+        def poller():
+            while True:
+                try:
+                    delay = self._poll_playback()
+                except Exception as e:
+                    logger.error(f"Playback poll error: {e}")
+                    delay = POLL_S
+                self._poll_wake.wait(delay)
+                self._poll_wake.clear()
+
         def writer():
             while True:
-                time.sleep(interval_seconds)
-                try:
-                    self._write_playback_shared_file()
-                except Exception as e:
-                    logger.debug(f"Playback writer error: {e}")
+                self._write_playback_shared_file()
+                time.sleep(1)
 
-        thread = threading.Thread(target=writer, daemon=True)
-        thread.start()
-        logger.info("Playback writer thread started")
+        threading.Thread(target=poller, name="spotify-poll", daemon=True).start()
+        threading.Thread(target=writer, name="spotify-writer", daemon=True).start()
+        logger.info("Playback poll and writer threads started")
 
     def _start_token_refresh_thread(self, interval_seconds: int = 1800):
         """Start background thread for periodic token refresh (every 30 minutes).
@@ -266,6 +347,7 @@ class SpotifyController:
         load_state() defaults a corrupt file to True — so a pause you asked for
         came back as music playing on the next drive.
         """
+        self.refresh_playback_soon()  # every caller has just changed playback
         tmp_path = f"{self.state_file}.tmp"
         try:
             with open(tmp_path, 'w') as f:
@@ -295,6 +377,7 @@ class SpotifyController:
     
     def pause(self) -> bool:
         """Pause playback (explicit user command - prevents auto-resume)"""
+        self._resume_after_pause = False
         device_id = self.get_device_id()
         if not device_id:
             logger.warning("No device found for pause")
@@ -328,17 +411,21 @@ class SpotifyController:
             return False
 
     def soft_pause(self) -> bool:
-        """Pause playback without changing state (temporary, for mute during interaction).
+        """Pause for an interaction or sentry, remembering whether music was on.
 
-        Does not modify the state file so auto-resume still knows whether
-        music should come back after the interaction.
+        Only ever sets the flag: a second pause (sentry right after a command)
+        finds the music already stopped, and must not forget it was playing.
         """
+        info, status = self.snapshot()
+        if (info and info['is_playing']) or (status != 'ok' and self.load_state()):
+            self._resume_after_pause = True
         try:
             device_id = self.get_device_id()
             if not device_id:
                 return False
             sp = self.get_client()
             sp.pause_playback(device_id=device_id)
+            self.refresh_playback_soon()
             logger.info("Playback soft-paused (interaction)")
             return True
         except Exception as e:
@@ -346,13 +433,14 @@ class SpotifyController:
             return False
 
     def soft_resume(self) -> bool:
-        """Resume playback only if state says music should be playing.
+        """Resume the music soft_pause() stopped, and only that.
 
-        Checks the state file first — if the user explicitly paused,
-        this will NOT resume. Does not modify the state file.
+        This used to go by the saved state file, which only knows about pauses
+        made through VIVIAN. After one of those, music restarted from a phone
+        was paused by the next command and never came back.
         """
-        if not self.load_state():
-            logger.info("Soft resume skipped (music was explicitly paused)")
+        if not self._resume_after_pause:
+            logger.info("Soft resume skipped (music wasn't playing, or was paused on request)")
             return False
         try:
             device_id = self.get_device_id()
@@ -361,6 +449,8 @@ class SpotifyController:
                 return False
             sp = self.get_client()
             sp.start_playback(device_id=device_id)
+            self.refresh_playback_soon()
+            self._resume_after_pause = False
             logger.info("Playback soft-resumed (interaction over)")
             return True
         except Exception as e:
@@ -380,7 +470,6 @@ class SpotifyController:
             sp.start_playback(device_id=device_id)
             self.save_state(True)
             time.sleep(0.5)
-            self._write_playback_shared_file()
             logger.info("Skipped to next track")
             return True
         except Exception as e:
@@ -400,7 +489,6 @@ class SpotifyController:
             sp.start_playback(device_id=device_id)
             self.save_state(True)
             time.sleep(0.5)
-            self._write_playback_shared_file()
             logger.info("Went to previous track")
             return True
         except Exception as e:
@@ -439,6 +527,7 @@ class SpotifyController:
             current = playback.get('shuffle_state', False)
             new_state = not current
             sp.shuffle(state=new_state, device_id=device_id)
+            self.refresh_playback_soon()
             logger.info(f"Shuffle {'on' if new_state else 'off'}")
             return new_state
         except Exception as e:
@@ -674,50 +763,49 @@ class SpotifyController:
             logger.error(f"Artist playback failed: {e}")
             return None
     
+    @staticmethod
+    def _format_playback(playback: Optional[Dict]) -> Optional[Dict]:
+        if not playback or not playback.get("item"):
+            return None
+        
+        item = playback["item"]
+        
+        # Extract relevant information
+        images = item.get("album", {}).get("images", [])
+        art_url = images[0]["url"] if images else None
+
+        current_info = {
+            "is_playing": playback.get("is_playing", False),
+            "track_name": item.get("name", "Unknown"),
+            "artists": ", ".join(artist.get("name", "") for artist in item.get("artists", [])),
+            "album": item.get("album", {}).get("name", "Unknown"),
+            "album_uri": item.get("album", {}).get("uri", ""),
+            "album_art_url": art_url,
+            "track_uri": item.get("uri", ""),
+            "duration_ms": item.get("duration_ms", 0),
+            "progress_ms": playback.get("progress_ms") or 0,
+            "device_name": playback.get("device", {}).get("name", "Unknown"),
+            "volume": playback.get("device", {}).get("volume_percent", 0),
+            "shuffle": playback.get("shuffle_state", False),
+            "repeat": playback.get("repeat_state", "off")
+        }
+        
+        # Calculate percentage played
+        if current_info["duration_ms"] > 0:
+            current_info["percent_played"] = int(
+                (current_info["progress_ms"] / current_info["duration_ms"]) * 100
+            )
+        else:
+            current_info["percent_played"] = 0
+        
+        # Calculate time remaining
+        current_info["remaining_ms"] = current_info["duration_ms"] - current_info["progress_ms"]
+        return current_info
+
     def get_current_playback(self) -> Optional[Dict]:
-        """Get current playback information"""
+        """Ask Spotify for the current playback now. Displays use snapshot()."""
         try:
-            playback = self._current_playback()
-
-            if not playback or not playback.get("item"):
-                return None
-            
-            item = playback["item"]
-            
-            # Extract relevant information
-            images = item.get("album", {}).get("images", [])
-            art_url = images[0]["url"] if images else None
-
-            current_info = {
-                "is_playing": playback.get("is_playing", False),
-                "track_name": item.get("name", "Unknown"),
-                "artists": ", ".join(artist.get("name", "") for artist in item.get("artists", [])),
-                "album": item.get("album", {}).get("name", "Unknown"),
-                "album_uri": item.get("album", {}).get("uri", ""),
-                "album_art_url": art_url,
-                "track_uri": item.get("uri", ""),
-                "duration_ms": item.get("duration_ms", 0),
-                "progress_ms": playback.get("progress_ms", 0),
-                "device_name": playback.get("device", {}).get("name", "Unknown"),
-                "volume": playback.get("device", {}).get("volume_percent", 0),
-                "shuffle": playback.get("shuffle_state", False),
-                "repeat": playback.get("repeat_state", "off")
-            }
-            
-            # Calculate percentage played
-            if current_info["duration_ms"] > 0:
-                current_info["percent_played"] = int(
-                    (current_info["progress_ms"] / current_info["duration_ms"]) * 100
-                )
-            else:
-                current_info["percent_played"] = 0
-            
-            # Calculate time remaining
-            current_info["remaining_ms"] = current_info["duration_ms"] - current_info["progress_ms"]
-            
-            logger.debug(f"Current playback: {current_info['track_name']} by {current_info['artists']}")
-            return current_info
-            
+            return self._format_playback(self._current_playback())
         except Exception as e:
             logger.error(f"Error getting current playback: {e}")
             return None
